@@ -408,11 +408,14 @@ async function _onPush(peerId: string, pushed: SyncPush): Promise<void> {
       const messagesStore = useMessagesStore()
       await messagesStore.loadMessages(wire.channelId)
     } else if (wire.table === 'mutations' && wire.mutations && wire.mutations.length > 0) {
-      // Every row is checked like a live mutation (spec 08 §5): signature by the
-      // author's known key plus authorship. Rejected rows are not stored, so
-      // negentropy offers them again next session (e.g. once the target message
-      // has arrived). member_join rows go first: they introduce the keys the
-      // other rows are verified against, so each is stored before the next check.
+      // Every row is checked like a live mutation (spec 08 §5, spec 11): signature
+      // by the author's known key, authorship and permission. Rejected rows are
+      // not stored, so negentropy offers them again next session (e.g. once the
+      // target message has arrived). member_join rows go first: they introduce
+      // the keys and members the other rows are checked against. A row can also
+      // depend on another row of the same push (an admission by a member whose
+      // own join comes later, a role grant before its use, a create before an
+      // update), so rejected rows are retried while a pass still accepts rows.
       const { authorizeMutation, mutationToRow } = await import('./mutationAuth')
       const ordered = [
         ...wire.mutations.filter(r => r.type === 'member_join'),
@@ -428,81 +431,92 @@ async function _onPush(peerId: string, pushed: SyncPush): Promise<void> {
       const emojiStore = useEmojiStore()
 
       let accepted = 0
-      for (const row of ordered) {
-        if (row.channel_id !== wire.channelId) {
-          logger.warn('sync', 'mutation', row.id, 'rejected: not in pushed channel', wire.channelId)
-          continue
-        }
-        const auth = await authorizeMutation(_rowToMutation(row))
-        if (!auth.ok) {
-          logger.warn('sync', 'mutation', row.id, 'rejected:', auth.reason)
-          continue
-        }
-        const mutation = auth.mutation
-        await invoke('sync_save_mutations', { mutations: [mutationToRow(mutation)] })
-        accepted++
-
-        // Hydrate channels, members, emoji from server-level mutations
-        if (wire.channelId === '__server__') {
-          if (['channel_create', 'channel_update', 'channel_delete'].includes(mutation.type)) {
-            await channelsStore.applyChannelMutation(mutation)
+      let pending = ordered.filter(row => {
+        if (row.channel_id === wire.channelId) return true
+        logger.warn('sync', 'mutation', row.id, 'rejected: not in pushed channel', wire.channelId)
+        return false
+      })
+      const rejected = new Map<string, string>()
+      for (let progress = true; progress && pending.length > 0;) {
+        progress = false
+        const retry: MutationRow[] = []
+        for (const row of pending) {
+          const auth = await authorizeMutation(_rowToMutation(row))
+          if (!auth.ok) {
+            rejected.set(row.id, auth.reason)
+            retry.push(row)
+            continue
           }
+          rejected.delete(row.id)
+          progress = true
+          const mutation = auth.mutation
+          await invoke('sync_save_mutations', { mutations: [mutationToRow(mutation)] })
+          accepted++
 
-          if (mutation.type === 'member_join' && mutation.newContent) {
-            const payload = JSON.parse(mutation.newContent)
-            if (payload.serverId && payload.userId) {
-              const member = {
-                userId:        payload.userId        as string,
-                serverId:      payload.serverId      as string,
-                displayName:   (payload.displayName  as string) ?? '',
-                roles:         (payload.roles        as string[]) ?? ['member'],
-                joinedAt:      (payload.joinedAt     as string) ?? mutation.createdAt,
-                publicSignKey: (payload.publicSignKey as string) ?? '',
-                publicDHKey:   (payload.publicDHKey   as string) ?? '',
-                onlineStatus:  'offline' as const,
+          // Hydrate channels, members, emoji from server-level mutations
+          if (wire.channelId === '__server__') {
+            if (['channel_create', 'channel_update', 'channel_delete'].includes(mutation.type)) {
+              await channelsStore.applyChannelMutation(mutation)
+            }
+
+            if (mutation.type === 'member_join' && mutation.newContent) {
+              const payload = JSON.parse(mutation.newContent)
+              if (payload.serverId && payload.userId) {
+                const member = {
+                  userId:        payload.userId        as string,
+                  serverId:      payload.serverId      as string,
+                  displayName:   (payload.displayName  as string) ?? '',
+                  roles:         (payload.roles        as string[]) ?? ['member'],
+                  joinedAt:      (payload.joinedAt     as string) ?? mutation.createdAt,
+                  publicSignKey: (payload.publicSignKey as string) ?? '',
+                  publicDHKey:   (payload.publicDHKey   as string) ?? '',
+                  onlineStatus:  'offline' as const,
+                }
+                // Update in-memory reactive map
+                if (!serversStore.members[member.serverId]) serversStore.members[member.serverId] = {}
+                serversStore.members[member.serverId][member.userId] = member
+                // Persist to SQLite so fetchMembers can reload C after restart or server switch
+                await invoke('db_upsert_member', {
+                  member: {
+                    user_id:         member.userId,
+                    server_id:       member.serverId,
+                    display_name:    member.displayName,
+                    roles:           JSON.stringify(member.roles),
+                    joined_at:       member.joinedAt,
+                    public_sign_key: member.publicSignKey,
+                    public_dh_key:   member.publicDHKey,
+                    online_status:   member.onlineStatus,
+                  },
+                })
               }
-              // Update in-memory reactive map
-              if (!serversStore.members[member.serverId]) serversStore.members[member.serverId] = {}
-              serversStore.members[member.serverId][member.userId] = member
-              // Persist to SQLite so fetchMembers can reload C after restart or server switch
-              await invoke('db_upsert_member', {
-                member: {
-                  user_id:         member.userId,
-                  server_id:       member.serverId,
-                  display_name:    member.displayName,
-                  roles:           JSON.stringify(member.roles),
-                  joined_at:       member.joinedAt,
-                  public_sign_key: member.publicSignKey,
-                  public_dh_key:   member.publicDHKey,
-                  online_status:   member.onlineStatus,
-                },
-              })
             }
-          }
 
-          if (mutation.type === 'member_profile_update' && mutation.newContent) {
-            const patch = JSON.parse(mutation.newContent)
-            if (patch.serverId) {
-              serversStore.updateMemberProfile(patch.serverId, mutation.targetId, patch)
+            if (mutation.type === 'member_profile_update' && mutation.newContent) {
+              const patch = JSON.parse(mutation.newContent)
+              if (patch.serverId) {
+                serversStore.updateMemberProfile(patch.serverId, mutation.targetId, patch)
+              }
             }
-          }
 
-          if (mutation.type === 'emoji_add' && mutation.newContent) {
-            emojiStore.applyEmojiAddMutation(JSON.parse(mutation.newContent))
-          }
-          if (mutation.type === 'emoji_remove') {
-            emojiStore.applyEmojiRemoveMutation(mutation.targetId)
-          }
+            if (mutation.type === 'emoji_add' && mutation.newContent) {
+              emojiStore.applyEmojiAddMutation(JSON.parse(mutation.newContent))
+            }
+            if (mutation.type === 'emoji_remove') {
+              emojiStore.applyEmojiRemoveMutation(mutation.targetId)
+            }
 
-          if (mutation.type.startsWith('governance_') && mutation.newContent) {
-            const { useGovernanceStore } = await import('@/stores/governanceStore')
-            const serverId = mutation.targetId
-            if (serverId) {
-              await useGovernanceStore().applyGovernanceMutation(serverId, mutation.id, mutation.type, JSON.parse(mutation.newContent))
+            if (mutation.type.startsWith('governance_') && mutation.newContent) {
+              const { useGovernanceStore } = await import('@/stores/governanceStore')
+              const serverId = mutation.targetId
+              if (serverId) {
+                await useGovernanceStore().applyGovernanceMutation(serverId, mutation.id, mutation.type, JSON.parse(mutation.newContent))
+              }
             }
           }
         }
+        pending = retry
       }
+      for (const [id, reason] of rejected) logger.warn('sync', 'mutation', id, 'rejected:', reason)
 
       // Refresh mutations for the affected channel
       if (accepted > 0 && wire.channelId !== '__server__') {

@@ -160,6 +160,20 @@ rendezvous server.
 - Lab: run `hexfield-server` in `hf-pub`. New rows: `cone-nofwd-rdv` (pass),
   `symA-symB-nofwd-rdv-turn` (pass after step 3).
 
+> **Done (code and lab).** The actor lives in `src-tauri/src/rendezvous.rs` and
+> emits through `EventSink`. When the joiner is connected to a different server
+> than the invite names, `connectRendezvousForJoin` opens an *extra* connection
+> (`signal_connect_extra`) with its own session token. Signals to the inviter go
+> through it, and every peer whose signal arrives through it is routed back the
+> same way (`signal_send`: LAN → extra → primary). Its state comes as
+> `signal_extra_state`, so it never triggers the primary reconnect. It is not
+> reconnected when it drops (TODO). The probe signs in with a fresh Ed25519 key,
+> dials the invite endpoint first and falls back after `--dial-timeout-secs`
+> (5 s). netlab case column 10 `signal` = `lan|rdv|manual`. Results (WSL, full
+> matrix 17/17 as expected; new rows 5/5 each on repeat): `cone-nofwd-rdv` pass,
+> srflx↔srflx, connect ≈ 5.7 s (5 s dial timeout + 0.7 s);
+> `symA-symB-nofwd-rdv-turn` pass, relay. A two-instance test is still open.
+
 ### 1b. Manual code exchange (serverless)
 
 *Fixes:* joins without a port forward and without any server, when both
@@ -188,6 +202,14 @@ sides are behind cone NATs (most home routers).
   lab can pass codes between namespaces through files.
 - Lab: row `cone-nofwd-manual` (pass). `sym*-nofwd-manual` stays `fail`, because
   a manual exchange cannot get through symmetric NAT without TURN.
+
+> **Done (probe and lab).** The probe passes the raw non-trickle SDP from
+> `create_offer_code`/`accept_offer_code` as JSON files (`{"v":1,"from","sdp"}`,
+> written atomically). The signed, compressed code wrapper is frontend code
+> (`directConnectService.ts`) and has its own unit tests. Results: `cone-nofwd-manual`
+> pass (5/5, srflx↔srflx, connect ≈ 0.6 s after the answer);
+> `symA-symB-nofwd-manual` fails at the `ice` stage as expected. A two-instance
+> test of the Direct Connect modal is still open.
 
 ### 2. Wire the frontend ICE config into Rust
 

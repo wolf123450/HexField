@@ -1,33 +1,16 @@
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter, State};
-use tokio::sync::mpsc;
-use futures_util::{SinkExt, StreamExt};
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::http::{header::AUTHORIZATION, HeaderValue, Request};
-use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tauri::{AppHandle, State};
 
+use crate::rendezvous;
 use crate::AppState;
 #[cfg(not(mobile))]
 use crate::lan;
 #[cfg(not(mobile))]
 use std::sync::atomic::Ordering;
 
-/// Build the WebSocket upgrade request. A session token goes in the
-/// `Authorization: Bearer` header, never in the URL, so it stays out of
-/// proxy access logs.
-fn ws_request(url: &str, token: Option<&str>) -> Result<Request<()>, String> {
-    let mut req = url.into_client_request().map_err(|e| e.to_string())?;
-    if let Some(t) = token.filter(|t| !t.is_empty()) {
-        let value = HeaderValue::from_str(&format!("Bearer {t}")).map_err(|e| e.to_string())?;
-        req.headers_mut().insert(AUTHORIZATION, value);
-    }
-    Ok(req)
-}
-
-/// Connect to a WebSocket signaling server.
-/// Spawns a tokio task that reads incoming messages and emits them as Tauri events.
-/// Outgoing messages are sent via the `signal_tx` channel stored in AppState.
-/// `token` (rendezvous session token) is sent as `Authorization: Bearer`.
+/// Connect to the primary rendezvous server's WebSocket (see `rendezvous.rs`).
+/// Replaces any primary connection already open. `token` (rendezvous session
+/// token) is sent as `Authorization: Bearer`.
 #[tauri::command]
 pub async fn signal_connect(
     app_handle: AppHandle,
@@ -35,176 +18,52 @@ pub async fn signal_connect(
     url: String,
     token: Option<String>,
 ) -> Result<(), String> {
-    let request = ws_request(&url, token.as_deref()).map_err(|e| {
+    rendezvous::connect(
+        &url,
+        token.as_deref(),
+        Arc::clone(&state.signal_tx),
+        crate::event_sink::from_app(&app_handle),
+        rendezvous::Role::Primary,
+    )
+    .map_err(|e| {
         log::error!("WS signaling: bad URL or token: {}", e);
         e
-    })?;
-
-    // Disconnect any existing connection first
-    {
-        let mut tx_guard = state.signal_tx.lock().map_err(|e| e.to_string())?;
-        if tx_guard.is_some() {
-            *tx_guard = None;
-        }
-    }
-
-    let (outgoing_tx, mut outgoing_rx) = mpsc::channel::<serde_json::Value>(256);
-
-    // Store the sender so signal_send can use it
-    {
-        let mut tx_guard = state.signal_tx.lock().map_err(|e| e.to_string())?;
-        *tx_guard = Some(outgoing_tx);
-    }
-
-    // The task holds only a weak handle to its own sender, so dropping the
-    // stored sender (disconnect or a newer connect) still closes `outgoing_rx`.
-    let own_tx = {
-        let tx_guard = state.signal_tx.lock().map_err(|e| e.to_string())?;
-        tx_guard.as_ref().map(|s| s.downgrade())
-    };
-    // Clone the Arc so the spawned task can clear the sender on shutdown
-    let signal_tx_ref = Arc::clone(&state.signal_tx);
-    let app = app_handle.clone();
-
-    tokio::spawn(async move {
-        let _ = app.emit("signal_state", "connecting");
-
-        // Log only scheme/host/path, never a query string.
-        let log_url = url.split('?').next().unwrap_or_default().to_string();
-
-        let ws_stream = match tokio_tungstenite::connect_async(request).await {
-            Ok((stream, _)) => stream,
-            Err(e) => {
-                log::error!("WS connect to {} failed: {}", log_url, e);
-                if release_if_current(&signal_tx_ref, own_tx.as_ref()) {
-                    let _ = app.emit("signal_state", "error");
-                }
-                return;
-            }
-        };
-
-        let _ = app.emit("signal_state", "connected");
-        log::info!("WS signaling connected to {}", log_url);
-
-        let (mut ws_sink, mut ws_source) = ws_stream.split();
-
-        let mut keepalive = tokio::time::interval(KEEPALIVE_INTERVAL);
-        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        keepalive.tick().await; // the first tick fires immediately
-        let mut last_rx = tokio::time::Instant::now();
-
-        loop {
-            tokio::select! {
-                // Keepalive: app-level ping (the server answers pong). A
-                // connection silent for two intervals is treated as dead.
-                _ = keepalive.tick() => {
-                    if last_rx.elapsed() >= KEEPALIVE_INTERVAL * 2 {
-                        log::warn!("WS signaling: no traffic for {:?}, reconnecting", last_rx.elapsed());
-                        break;
-                    }
-                    let ping = serde_json::json!({ "type": "ping" }).to_string();
-                    if let Err(e) = ws_sink.send(WsMessage::Text(ping.into())).await {
-                        log::error!("WS keepalive send error: {}", e);
-                        break;
-                    }
-                }
-                // Incoming WS message -> emit to frontend
-                msg = ws_source.next() => {
-                    if matches!(msg, Some(Ok(_))) {
-                        last_rx = tokio::time::Instant::now();
-                    }
-                    match msg {
-                        Some(Ok(WsMessage::Text(text))) => {
-                            match serde_json::from_str::<serde_json::Value>(&text) {
-                                Ok(payload) if is_pong(&payload) => {}
-                                Ok(payload) => {
-                                    if let Err(e) = app.emit("signal_message", payload) {
-                                        log::error!("Failed to emit signal_message: {}", e);
-                                    }
-                                }
-                                Err(e) => {
-                                    log::warn!("Non-JSON WS message: {}", e);
-                                }
-                            }
-                        }
-                        Some(Ok(WsMessage::Close(frame))) => {
-                            // Code 4001: session token expired. The frontend
-                            // reconnects with a fresh token.
-                            log::info!("WS connection closed by server: {:?}", frame);
-                            break;
-                        }
-                        None => {
-                            log::info!("WS connection closed");
-                            break;
-                        }
-                        Some(Err(e)) => {
-                            log::error!("WS read error: {}", e);
-                            break;
-                        }
-                        _ => {} // Ping/Pong handled by tungstenite
-                    }
-                }
-                // Outgoing message from frontend -> send to WS
-                outgoing = outgoing_rx.recv() => {
-                    match outgoing {
-                        Some(payload) => {
-                            let text = serde_json::to_string(&payload).unwrap_or_default();
-                            if let Err(e) = ws_sink.send(WsMessage::Text(text.into())).await {
-                                log::error!("WS send error: {}", e);
-                                break;
-                            }
-                        }
-                        None => {
-                            // Channel closed — disconnect requested
-                            log::info!("Signal send channel closed, shutting down WS");
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        // Clean up. A connection replaced by a newer `signal_connect` stays
-        // quiet: its "disconnected" would make the frontend reconnect again.
-        let _ = ws_sink.close().await;
-        if release_if_current(&signal_tx_ref, own_tx.as_ref()) {
-            let _ = app.emit("signal_state", "disconnected");
-        }
-    });
-
-    Ok(())
+    })
 }
 
-/// How often the rendezvous WebSocket sends a keepalive ping. Well under the
-/// idle timeouts of common NATs and proxies.
-const KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(45);
-
-fn is_pong(payload: &serde_json::Value) -> bool {
-    payload.get("type").and_then(|t| t.as_str()) == Some("pong")
+/// Connect to an extra rendezvous server for a join, without touching the
+/// primary connection: used when an invite names a different server than
+/// the one this app is connected to. Signals to every peer in `peers` (the
+/// inviter) go through it. State changes are emitted as `signal_extra_state`.
+#[tauri::command]
+pub async fn signal_connect_extra(
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+    url: String,
+    token: Option<String>,
+    peers: Vec<String>,
+) -> Result<(), String> {
+    let hub = Arc::clone(&state.rendezvous_extra);
+    for peer in &peers {
+        hub.set_route(peer, &url);
+    }
+    rendezvous::connect(
+        &url,
+        token.as_deref(),
+        hub.slot(&url),
+        crate::event_sink::from_app(&app_handle),
+        rendezvous::Role::Extra { url: url.clone(), hub: Arc::clone(&hub) },
+    )
+    .map_err(|e| {
+        log::error!("WS signaling (extra): bad URL or token: {}", e);
+        e
+    })
 }
 
-type SignalTxSlot = std::sync::Mutex<Option<mpsc::Sender<serde_json::Value>>>;
-
-/// Called when a connection task ends. Returns false if a newer connection
-/// has replaced this one (leave it alone). Otherwise clears the stored sender
-/// if it is still ours and returns true, so the caller reports the state change.
-fn release_if_current(
-    slot: &SignalTxSlot,
-    own: Option<&mpsc::WeakSender<serde_json::Value>>,
-) -> bool {
-    let Ok(mut guard) = slot.lock() else { return true };
-    let ours = own.and_then(|w| w.upgrade());
-    match guard.as_ref() {
-        // Explicit disconnect already cleared the slot.
-        None => true,
-        Some(current) => match ours {
-            Some(me) if current.same_channel(&me) => {
-                *guard = None;
-                true
-            }
-            _ => false,
-        },
-    }
+/// Close every extra rendezvous connection opened by `signal_connect_extra`.
+#[tauri::command]
+pub fn signal_disconnect_extra(state: State<AppState>) {
+    state.rendezvous_extra.disconnect_all();
 }
 
 /// Disconnect from the signaling server.
@@ -219,8 +78,10 @@ pub fn signal_disconnect(state: State<AppState>) -> Result<(), String> {
 ///
 /// Routing priority:
 ///   1. Direct LAN connection to the target peer (if `payload.to` is present)
-///   2. Rendezvous WebSocket (if connected)
-///   3. Error — no path available
+///   2. An extra rendezvous connection the peer is routed through (join via
+///      an invite's server, see `signal_connect_extra`)
+///   3. Primary rendezvous WebSocket (if connected)
+///   4. Error — no path available
 #[tauri::command]
 pub async fn signal_send(
     state: State<'_, AppState>,
@@ -241,11 +102,9 @@ pub async fn signal_send(
         }
     }
 
-    // Fall through to rendezvous server.
-    let tx = {
-        let guard = state.signal_tx.lock().map_err(|e| e.to_string())?;
-        guard.clone()
-    };
+    // Fall through to the rendezvous server that reaches the peer.
+    let to = payload.get("to").and_then(|v| v.as_str());
+    let tx = rendezvous::pick_sender(to, &state.rendezvous_extra, &state.signal_tx);
     match tx {
         Some(sender) => sender.send(payload).await.map_err(|e| e.to_string()),
         None => Err("Not connected to any signaling server".to_string()),
@@ -477,66 +336,6 @@ mod tests {
         let swapped = port.swap(0, Ordering::Relaxed);
         assert_eq!(swapped, 9999);
         assert_eq!(port.load(Ordering::Relaxed), 0);
-    }
-
-    #[test]
-    fn ws_request_puts_token_in_authorization_header_not_url() {
-        let req = super::ws_request("wss://rdv.example/ws", Some("tok.abc")).unwrap();
-        assert_eq!(req.headers().get("authorization").unwrap(), "Bearer tok.abc");
-        assert_eq!(req.uri().to_string(), "wss://rdv.example/ws");
-        assert!(req.headers().get("sec-websocket-key").is_some());
-    }
-
-    #[test]
-    fn ws_request_without_token_has_no_authorization_header() {
-        let req = super::ws_request("ws://10.0.0.1:7700/ws", None).unwrap();
-        assert!(req.headers().get("authorization").is_none());
-        let req = super::ws_request("ws://10.0.0.1:7700/ws", Some("")).unwrap();
-        assert!(req.headers().get("authorization").is_none());
-    }
-
-    #[test]
-    fn ws_request_rejects_bad_input() {
-        assert!(super::ws_request("not a url", None).is_err());
-        assert!(super::ws_request("ws://h/ws", Some("bad\ntoken")).is_err());
-    }
-
-    #[test]
-    fn pong_is_recognised() {
-        assert!(super::is_pong(&serde_json::json!({ "type": "pong" })));
-        assert!(!super::is_pong(&serde_json::json!({ "type": "signal_offer" })));
-        assert!(!super::is_pong(&serde_json::json!({})));
-    }
-
-    type Tx = tokio::sync::mpsc::Sender<serde_json::Value>;
-
-    #[test]
-    fn release_clears_own_sender_and_reports() {
-        let (tx, _rx) = tokio::sync::mpsc::channel::<serde_json::Value>(1);
-        let weak = tx.downgrade();
-        let slot: Mutex<Option<Tx>> = Mutex::new(Some(tx));
-        assert!(super::release_if_current(&slot, Some(&weak)));
-        assert!(slot.lock().unwrap().is_none());
-    }
-
-    #[test]
-    fn release_leaves_newer_connection_alone() {
-        let (old_tx, _old_rx) = tokio::sync::mpsc::channel::<serde_json::Value>(1);
-        let old_weak = old_tx.downgrade();
-        drop(old_tx); // replaced by a newer signal_connect
-        let (new_tx, _new_rx) = tokio::sync::mpsc::channel::<serde_json::Value>(1);
-        let slot: Mutex<Option<Tx>> = Mutex::new(Some(new_tx));
-        assert!(!super::release_if_current(&slot, Some(&old_weak)));
-        assert!(slot.lock().unwrap().is_some(), "newer sender must stay");
-    }
-
-    #[test]
-    fn release_after_explicit_disconnect_reports() {
-        let (tx, _rx) = tokio::sync::mpsc::channel::<serde_json::Value>(1);
-        let weak = tx.downgrade();
-        drop(tx);
-        let slot: Mutex<Option<Tx>> = Mutex::new(None);
-        assert!(super::release_if_current(&slot, Some(&weak)));
     }
 
     #[test]

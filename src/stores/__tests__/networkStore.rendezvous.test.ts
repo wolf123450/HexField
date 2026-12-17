@@ -7,6 +7,8 @@
  *  - reconnect after "disconnected"/"error" re-authenticates with a fresh token
  *  - disconnect() stops reconnecting
  *  - peer_unavailable replies are logged and not dispatched
+ *  - a join through an invite naming a different server opens an extra
+ *    connection to it, without touching the primary connection or its token
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
@@ -22,6 +24,8 @@ vi.mock('@/services/signalingService', () => ({
     init:       vi.fn().mockResolvedValue(undefined),
     connect:    vi.fn().mockResolvedValue(undefined),
     disconnect: vi.fn().mockResolvedValue(undefined),
+    connectExtra:    vi.fn().mockResolvedValue(undefined),
+    disconnectExtra: vi.fn().mockResolvedValue(undefined),
     send:       vi.fn().mockResolvedValue(undefined),
   },
 }))
@@ -97,10 +101,10 @@ async function setupStore() {
   // init() auto-connects in the background; wait until TURN was fetched.
   await vi.waitFor(() => expect(callsTo('/turn/credentials').length).toBeGreaterThan(0))
   const { signalingService } = await import('@/services/signalingService')
-  const [onMessage, onState] = vi.mocked(signalingService.init).mock.calls[0] as unknown as [
-    (p: Record<string, unknown>) => void, (s: string) => void,
+  const [onMessage, onState, onExtraState] = vi.mocked(signalingService.init).mock.calls[0] as unknown as [
+    (p: Record<string, unknown>) => void, (s: string) => void, (s: { url: string; state: string }) => void,
   ]
-  return { store, onMessage, onState, signalingService }
+  return { store, onMessage, onState, onExtraState, signalingService }
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────
@@ -263,6 +267,71 @@ describe('networkStore rendezvous client', () => {
 
       expect(signalingService.connect).not.toHaveBeenCalled()
       expect(fetchMock).not.toHaveBeenCalled()
+    })
+
+    it('reuses the connection when the invite names the same server', async () => {
+      const { store, onState, signalingService } = await setupStore()
+      onState('connected')
+      fetchMock.mockClear()
+
+      await store.connectRendezvousForJoin('user-alice', 'https://RDV.example/', 'user-bob')
+
+      expect(signalingService.connectExtra).not.toHaveBeenCalled()
+      expect(fetchMock).not.toHaveBeenCalled()
+    })
+
+    it('opens an extra connection when the invite names a different server', async () => {
+      const { store, onState, onExtraState, signalingService } = await setupStore()
+      onState('connected')
+      vi.mocked(signalingService.connect).mockClear()
+
+      const join = store.connectRendezvousForJoin('user-alice', 'https://other-rdv.example', 'user-bob')
+      await vi.waitFor(() => expect(signalingService.connectExtra).toHaveBeenCalled())
+      onExtraState({ url: 'wss://other-rdv.example/ws', state: 'connected' })
+      await join
+
+      expect(callsTo('/auth/challenge').some(([url]) => url.startsWith('https://other-rdv.example'))).toBe(true)
+      expect(signalingService.connectExtra).toHaveBeenCalledWith('wss://other-rdv.example/ws', 'tok-2', ['user-bob'])
+      // The primary connection and its session token are untouched.
+      expect(signalingService.connect).not.toHaveBeenCalled()
+      expect(store.getRendezvousToken()).toBe('tok-1')
+    })
+
+    it('fails when the extra connection cannot be opened', async () => {
+      const { store, onState, onExtraState, signalingService } = await setupStore()
+      onState('connected')
+
+      const join = store.connectRendezvousForJoin('user-alice', 'https://other-rdv.example', 'user-bob')
+      await vi.waitFor(() => expect(signalingService.connectExtra).toHaveBeenCalled())
+      onExtraState({ url: 'wss://other-rdv.example/ws', state: 'error' })
+
+      await expect(join).rejects.toThrow("Could not reach the invite's rendezvous server")
+      // An error on the extra connection never triggers the primary reconnect.
+      expect(signalingService.connect).toHaveBeenCalledTimes(1)
+    })
+
+    it('times out when the extra connection never opens', async () => {
+      const { store, onState } = await setupStore()
+      onState('connected')
+
+      await expect(store.connectRendezvousForJoin('user-alice', 'https://other-rdv.example', 'user-bob', 200))
+        .rejects.toThrow('Signaling connection timed out')
+    })
+
+    it('fails when signing in to the invite\'s server fails', async () => {
+      const { store, onState, signalingService } = await setupStore()
+      onState('connected')
+      fetchMock.mockRejectedValueOnce(new Error('ECONNREFUSED'))
+
+      await expect(store.connectRendezvousForJoin('user-alice', 'https://other-rdv.example', 'user-bob'))
+        .rejects.toThrow('ECONNREFUSED')
+      expect(signalingService.connectExtra).not.toHaveBeenCalled()
+    })
+
+    it('disconnect() closes extra connections', async () => {
+      const { store, signalingService } = await setupStore()
+      await store.disconnect()
+      expect(signalingService.disconnectExtra).toHaveBeenCalled()
     })
 
     it('connects using the invite-supplied URL when nothing is configured locally', async () => {

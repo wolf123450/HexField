@@ -14,7 +14,7 @@ vi.mock('@tauri-apps/api/core',  () => ({ invoke: (...args: unknown[]) => invoke
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn().mockResolvedValue(() => {}) }))
 
 vi.mock('@/services/signalingService', () => ({
-  signalingService: { init: vi.fn().mockResolvedValue(undefined), connect: vi.fn(), disconnect: vi.fn().mockResolvedValue(undefined), send: vi.fn() },
+  signalingService: { init: vi.fn().mockResolvedValue(undefined), connect: vi.fn(), disconnect: vi.fn().mockResolvedValue(undefined), disconnectExtra: vi.fn().mockResolvedValue(undefined), send: vi.fn() },
 }))
 
 vi.mock('@/services/webrtcService', () => ({

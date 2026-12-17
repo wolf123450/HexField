@@ -99,7 +99,10 @@ networkStore.broadcastToServer(serverId, { type: 'chat_message', ..., envelopes,
 `edit`, `delete`) and `attachment_want` for a chat attachment go through
 `networkStore.broadcastToServer(serverId, ...)`: only connected peers that are members
 of that server receive them. This is the same set that receives an envelope, so
-non-members lose nothing they could read. Avatar/emoji `attachment_want` (no
+non-members lose nothing they could read. Typing indicators (`typing_start` /
+`typing_stop`) also go only to members of the channel's server; a channel that is in
+no known server sends nothing, and a received `typing_start` counts only if the sender
+is a member of the channel's server and we joined it. Avatar/emoji `attachment_want` (no
 `messageId`) and server-level mutations still go to every connected peer.
 
 **Receive check.** `receiveEncryptedMessage` accepts a message only if its `authorId`
@@ -173,9 +176,39 @@ previews, so the per-message preview budget went from 36 K to 27 K chars
 60 000 bytes.
 
 **Not covered yet.** History sync (`sync_push`) sends stored rows, including
-`raw_attachments` and `content`, as plaintext over the (DTLS-encrypted) data channel,
-and it does not check that the peer is a member of the channel's server. Edit
-`newContent` in mutations is also plaintext. Both are follow-up work.
+`raw_attachments`, `content` and edit `new_content`, as plaintext over the
+(DTLS-encrypted) data channel. It sends them only to peers who share the server
+(`syncService._sharesServer`). Encrypting sync rows end to end is follow-up work.
+
+### 4.2 Encrypted edits
+
+The new text of an `edit` mutation is as private as message content. On the live
+`mutation` wire message an edit has **no** `newContent` and **no** `sig`. The sender
+(`messagesStore.sendEditMutation`) signs the mutation as usual (§5), then encrypts
+`JSON.stringify({ newContent, sig })` with `encryptMessage` for the same targets as a
+chat message (each member's identity and device keys, plus our own):
+
+```typescript
+{ type: 'mutation', serverId, mutation: { id, type: 'edit', targetId, channelId, authorId, logicalTs, createdAt },
+  envelopes: EncryptedEnvelope[] }
+```
+
+The signature goes inside the envelope too: it covers the plaintext, so a clear `sig`
+would let anyone on the path confirm a guess of the text.
+
+The receiver (`networkStore.handleMutationMessage` → `messagesStore.openEditMutation`)
+looks up the author's keys in the member record of the wire `serverId` (device keys as
+a fallback), opens the first envelope for us that verifies, and puts `newContent` and
+`sig` back on the mutation. Plaintext `newContent`/`sig` on the wire are ignored. Then
+`authorizeMutation` runs as for any mutation, so the restored signature must verify.
+No envelope that opens → the edit is dropped. It is not stored, so history sync can
+still deliver it. The DB row keeps the plaintext `new_content` and `sig` (local data).
+
+There is no compatibility path: an old client's plaintext edit is rejected, and an old
+client cannot read a new edit. Code: `chatWire.ts` (`buildEditEnvelopes`,
+`openEditEnvelope`). Tests: `chatWire.test.ts` (round trip, wrong key, tamper, frame
+budget: an edit to 20 recipients stays under 60 000 bytes), `messagesStore.test.ts`,
+`networkStore.scope.test.ts`.
 
 ---
 
@@ -203,13 +236,14 @@ and it does not check that the peer is a member of the channel's server. Edit
 |---|---|
 | Signature | Valid under a known key of `authorId`. No known key → drop. |
 | Live sender | The peer that sent a live `mutation` message must be `authorId`. (Sync relays third-party history, so it has no sender check.) |
-| Channel/server | Live path: a real `channelId` must be a channel of the wire's `serverId` in our DB. |
+| Channel/server | Live path: a real `channelId` must be a channel of the wire's `serverId` in our DB. Every mutation is attributed to one known server (spec 11 §3.1); on the live path that must be the wire's `serverId`. |
+| Ban / membership | A banned author is rejected. Every author except a joiner must be a member of the server (or its owner). |
 | `edit` | Target message must be in our DB, in the same channel, and authored by `authorId`. |
-| `delete` | As `edit`, but an admin/owner of the message's server may delete others' messages. |
+| `delete` | As `edit`, but a member with `MANAGE_MESSAGES` (moderator, admin, owner) may delete others' messages. |
 | `reaction_add` / `reaction_remove` | Target message in our DB and same channel; the reacting user is `authorId` (the signer). |
-| `member_join` | Self-join only (`authorId === targetId === payload.userId`). Verified with the key it introduces, which must match any key already known for that user (no key replacement). Roles other than `member` only for the server owner. |
+| `member_join` | Self-join only (`authorId === targetId === payload.userId`). Verified with the key it introduces, which must match any key already known for that user (no key replacement). Roles other than `member` only for the server owner. Everyone but the owner needs a join admission (spec 11 §4.1). |
 | `member_profile_update` | `targetId === authorId`. |
-| Server / role / channel / moderation / emoji / voice / governance | Signature only. Per-author permission checks (spec 11) are not implemented yet — see `docs/TODO.md`. |
+| Server / role / channel / moderation / emoji / voice / governance | The permission in spec 11 §3.1, checked with `hasPermission` against the author's current roles. |
 
 An edit/delete/reaction whose target message is unknown is **dropped, not held**. It is not stored, so negentropy offers it again on the next sync session, after the message has arrived.
 

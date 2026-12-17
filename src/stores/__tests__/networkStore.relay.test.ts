@@ -8,11 +8,14 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 
-vi.mock('@tauri-apps/api/core',  () => ({ invoke: vi.fn().mockResolvedValue(true) }))
+// The attachment is in use in srv-1, which both peers share (seeding scope, spec 12).
+vi.mock('@tauri-apps/api/core',  () => ({
+  invoke: vi.fn(async (cmd: string) => (cmd === 'attachment_server_ids' ? ['srv-1'] : true)),
+}))
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn().mockResolvedValue(() => {}) }))
 
 vi.mock('@/services/signalingService', () => ({
-  signalingService: { init: vi.fn().mockResolvedValue(undefined), connect: vi.fn(), disconnect: vi.fn(), send: vi.fn() },
+  signalingService: { init: vi.fn().mockResolvedValue(undefined), connect: vi.fn(), disconnect: vi.fn(), disconnectExtra: vi.fn().mockResolvedValue(undefined), send: vi.fn() },
 }))
 
 vi.mock('@/services/webrtcService', () => ({
@@ -47,6 +50,20 @@ vi.mock('@/stores/identityStore', () => ({
   }),
 }))
 
+vi.mock('@/stores/serversStore', () => ({
+  useServersStore: () => ({
+    joinedServerIds: ['srv-1'],
+    members:         {},
+    servers:         {},
+    isServerMember:  vi.fn().mockResolvedValue(true),
+    ensureMembers:   vi.fn().mockResolvedValue({}),
+    fetchMembers:    vi.fn(),
+    updateMemberStatus: vi.fn(),
+  }),
+}))
+
+const HASH = 'blake3:' + 'ab'.repeat(32)
+
 vi.mock('@/utils/natDetection', () => ({
   detectNATType: vi.fn().mockResolvedValue('open'),
   querySTUN:     vi.fn().mockResolvedValue(null),
@@ -66,7 +83,7 @@ async function setup() {
   return { store, webrtcService, onData, onConnected }
 }
 
-const flush = () => new Promise(r => setTimeout(r, 5))
+const flush = () => new Promise(r => setTimeout(r, 300))
 
 describe('relay policy', () => {
   beforeEach(() => {
@@ -94,7 +111,7 @@ describe('relay policy', () => {
     const { webrtcService, onData, onConnected } = await setup()
     onConnected('peer-relay', 'relay')
     vi.mocked(webrtcService.sendToPeer).mockClear()
-    onData('peer-relay', { type: 'attachment_chunk_request', contentHash: 'blake3:ab', chunkIndices: [0] })
+    onData('peer-relay', { type: 'attachment_chunk_request', contentHash: HASH, chunkIndices: [0] })
     await flush()
     const chunkSends = vi.mocked(webrtcService.sendToPeer).mock.calls
       .filter(([, msg]) => (msg as { type?: string })?.type === 'attachment_chunk')
@@ -105,7 +122,7 @@ describe('relay policy', () => {
     const { webrtcService, onData, onConnected } = await setup()
     onConnected('peer-direct', 'direct')
     vi.mocked(webrtcService.sendToPeer).mockClear()
-    onData('peer-direct', { type: 'attachment_chunk_request', contentHash: 'blake3:ab', chunkIndices: [0] })
+    onData('peer-direct', { type: 'attachment_chunk_request', contentHash: HASH, chunkIndices: [0] })
     await flush()
     const chunkSends = vi.mocked(webrtcService.sendToPeer).mock.calls
       .filter(([, msg]) => (msg as { type?: string })?.type === 'attachment_chunk')
@@ -117,8 +134,8 @@ describe('relay policy', () => {
     const attachmentService = await import('@/services/attachmentService')
     onConnected('peer-relay', 'relay')
     vi.mocked(webrtcService.sendToPeer).mockClear()
-    onData('peer-relay', { type: 'attachment_have', contentHash: 'blake3:ab' })
-    onData('peer-relay', { type: 'attachment_want', contentHash: 'blake3:ab', messageId: 'm1' })
+    onData('peer-relay', { type: 'attachment_have', contentHash: HASH })
+    onData('peer-relay', { type: 'attachment_want', contentHash: HASH, messageId: 'm1' })
     await flush()
     expect(attachmentService.addSeeder).not.toHaveBeenCalled()
     const haveSends = vi.mocked(webrtcService.sendToPeer).mock.calls

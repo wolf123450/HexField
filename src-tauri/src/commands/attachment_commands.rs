@@ -32,6 +32,13 @@ fn bits_path(dir: &PathBuf, content_hash: &str) -> PathBuf {
         .join(format!("{}.bits", content_hash))
 }
 
+/// True for a bare BLAKE3 hex digest: 64 lowercase hex characters, no prefix.
+/// Hashes from peers become file paths, so anything else is rejected.
+pub(crate) fn is_valid_content_hash(content_hash: &str) -> bool {
+    content_hash.len() == 64
+        && content_hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 fn ensure_dir(path: &PathBuf) -> Result<(), String> {
     std::fs::create_dir_all(path).map_err(|e| e.to_string())
 }
@@ -121,6 +128,36 @@ pub(crate) fn save_chunk_to(
         std::fs::rename(&part, &bin).map_err(|e| e.to_string())?;
     }
     Ok(complete)
+}
+
+/// IDs of the servers where `content_hash` is in use: a chat message attachment
+/// (in `raw_attachments`), a member avatar or banner, or a server avatar.
+/// Seeding is limited to peers who share one of these servers (spec 12).
+pub(crate) fn attachment_server_ids_in(
+    conn: &rusqlite::Connection,
+    content_hash: &str,
+) -> Result<Vec<String>, String> {
+    if !is_valid_content_hash(content_hash) {
+        return Ok(vec![]);
+    }
+    let prefixed = format!("blake3:{}", content_hash);
+    let mut stmt = conn
+        .prepare(
+            "SELECT server_id FROM messages
+               WHERE raw_attachments IS NOT NULL AND instr(raw_attachments, ?1) > 0
+             UNION
+             SELECT server_id FROM members
+               WHERE avatar_hash IN (?1, ?2) OR banner_hash IN (?1, ?2)
+             UNION
+             SELECT id FROM servers WHERE avatar_hash IN (?1, ?2)",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(rusqlite::params![content_hash, prefixed], |r| r.get::<_, String>(0))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    Ok(rows)
 }
 
 /// Read a chunk from a complete attachment for seeding to a requesting peer.
@@ -301,8 +338,21 @@ pub fn has_attachment(
     app_handle: tauri::AppHandle,
     content_hash: String,
 ) -> Result<bool, String> {
+    if !is_valid_content_hash(&content_hash) {
+        return Ok(false);
+    }
     let dir = attachments_dir(&app_handle)?;
     Ok(bin_path(&dir, &content_hash).exists())
+}
+
+/// Servers where `content_hash` is in use (see `attachment_server_ids_in`).
+#[tauri::command]
+pub fn attachment_server_ids(
+    state: tauri::State<AppState>,
+    content_hash: String,
+) -> Result<Vec<String>, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    attachment_server_ids_in(&conn, &content_hash)
 }
 
 /// Returns the total number of chunks for a file of `file_size` bytes.
@@ -331,6 +381,9 @@ pub fn save_attachment_chunk(
     total_chunks: u32,
     data: Vec<u8>,
 ) -> Result<bool, String> {
+    if !is_valid_content_hash(&content_hash) {
+        return Err("invalid content hash".into());
+    }
     let dir = attachments_dir(&app_handle)?;
     save_chunk_to(&dir, &content_hash, chunk_index, total_chunks, data)
 }
@@ -342,6 +395,9 @@ pub fn read_attachment_chunk(
     content_hash: String,
     chunk_index: u32,
 ) -> Result<Option<Vec<u8>>, String> {
+    if !is_valid_content_hash(&content_hash) {
+        return Ok(None);
+    }
     let dir = attachments_dir(&app_handle)?;
     read_chunk_from(&dir, &content_hash, chunk_index)
 }
@@ -629,6 +685,87 @@ pub fn migrate_attachment_inline_data(
 mod tests {
     use super::*;
     use std::time::{Duration, SystemTime};
+
+    //  Content-hash validation and the seeding scope lookup
+
+    const HASH: &str = "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262";
+
+    #[test]
+    fn content_hash_validation_accepts_only_bare_lowercase_hex() {
+        assert!(is_valid_content_hash(HASH));
+        assert!(!is_valid_content_hash(&format!("blake3:{}", HASH)));
+        assert!(!is_valid_content_hash(&HASH.to_uppercase()));
+        assert!(!is_valid_content_hash(&HASH[..63]));
+        assert!(!is_valid_content_hash("../../../../etc/passwd"));
+        assert!(!is_valid_content_hash(&format!("../{}", &HASH[3..])));
+        assert!(!is_valid_content_hash(""));
+    }
+
+    fn scope_conn() -> rusqlite::Connection {
+        let mut conn = rusqlite::Connection::open_in_memory().expect("in-memory DB");
+        crate::db::migrations::run(&mut conn);
+        for id in ["s1", "s2", "s3", "s4"] {
+            conn.execute(
+                "INSERT INTO servers (id, name, owner_id, created_at, raw_json)
+                 VALUES (?1, ?1, 'u', '2026-01-01', '{}')",
+                [id],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO channels (id, server_id, name, type, position, created_at)
+             VALUES ('c1', 's1', 'general', 'text', 0, '2026-01-01')",
+            [],
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn attachment_server_ids_finds_message_attachments() {
+        let conn = scope_conn();
+        let raw = format!(r#"[{{"id":"a1","contentHash":"blake3:{}"}}]"#, HASH);
+        conn.execute(
+            "INSERT INTO messages (id, channel_id, server_id, author_id, content, content_type,
+               created_at, logical_ts, verified, raw_attachments)
+             VALUES ('m1', 'c1', 's1', 'u', 'hi', 'text', '2026-01-01', '1-000000', 1, ?1)",
+            [raw],
+        )
+        .unwrap();
+        assert_eq!(attachment_server_ids_in(&conn, HASH).unwrap(), vec!["s1".to_string()]);
+    }
+
+    #[test]
+    fn attachment_server_ids_finds_avatars_and_banners() {
+        let conn = scope_conn();
+        conn.execute(
+            "INSERT INTO members (user_id, server_id, display_name, roles, joined_at,
+               public_sign_key, public_dh_key, avatar_hash)
+             VALUES ('u1', 's2', 'U1', '[]', '2026-01-01', 'k', 'k', ?1)",
+            [HASH],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO members (user_id, server_id, display_name, roles, joined_at,
+               public_sign_key, public_dh_key, banner_hash)
+             VALUES ('u2', 's3', 'U2', '[]', '2026-01-01', 'k', 'k', ?1)",
+            [format!("blake3:{}", HASH)],
+        )
+        .unwrap();
+        conn.execute("UPDATE servers SET avatar_hash = ?1 WHERE id = 's4'", [HASH]).unwrap();
+        let mut ids = attachment_server_ids_in(&conn, HASH).unwrap();
+        ids.sort();
+        assert_eq!(ids, vec!["s2".to_string(), "s3".to_string(), "s4".to_string()]);
+    }
+
+    #[test]
+    fn attachment_server_ids_is_empty_for_unknown_or_invalid_hashes() {
+        let conn = scope_conn();
+        assert!(attachment_server_ids_in(&conn, HASH).unwrap().is_empty());
+        // A wildcard-like or partial hash must never match (instr, not LIKE).
+        assert!(attachment_server_ids_in(&conn, "%").unwrap().is_empty());
+        assert!(attachment_server_ids_in(&conn, &HASH[..10]).unwrap().is_empty());
+    }
 
     //  Test helper: temporary directory cleaned up after each test 
 

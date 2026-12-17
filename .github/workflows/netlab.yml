@@ -13,9 +13,12 @@ on:
       - "src-tauri/src/lan.rs"
       - "src-tauri/src/webrtc_manager.rs"
       - "src-tauri/src/event_sink.rs"
+      - "src-tauri/src/rendezvous.rs"
       - "src-tauri/src/bin/netprobe.rs"
       - "src-tauri/Cargo.toml"
       - "scripts/netlab/**"
+      - "server/src/**"
+      - "server/Cargo.toml"
       - ".github/workflows/netlab.yml"
   pull_request:
     branches: [main]
@@ -23,9 +26,12 @@ on:
       - "src-tauri/src/lan.rs"
       - "src-tauri/src/webrtc_manager.rs"
       - "src-tauri/src/event_sink.rs"
+      - "src-tauri/src/rendezvous.rs"
       - "src-tauri/src/bin/netprobe.rs"
       - "src-tauri/Cargo.toml"
       - "scripts/netlab/**"
+      - "server/src/**"
+      - "server/Cargo.toml"
       - ".github/workflows/netlab.yml"
 
 jobs:
@@ -48,6 +54,7 @@ jobs:
             libasound2-dev \
             libssl-dev \
             pkg-config \
+            libsqlite3-dev \
             coturn iproute2 iptables jq
           sudo systemctl stop coturn || true
 
@@ -55,17 +62,24 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: src-tauri
+          workspaces: |
+            src-tauri
+            server
           key: netprobe
 
       - name: Build hexfield-netprobe
         working-directory: src-tauri
         run: cargo build --features netprobe --bin hexfield-netprobe
 
+      - name: Build hexfield-server (rendezvous rows)
+        working-directory: server
+        run: cargo build
+
       - name: Run NAT matrix
         run: |
           sudo -E env "PATH=$PATH" \
             PROBE="$GITHUB_WORKSPACE/src-tauri/target/debug/hexfield-netprobe" \
+            SERVER="$GITHUB_WORKSPACE/server/target/debug/hexfield-server" \
             OUT="$RUNNER_TEMP/netlab" \
             bash scripts/netlab/netlab.sh matrix
 

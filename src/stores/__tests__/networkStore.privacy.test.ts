@@ -1,6 +1,7 @@
 /**
- * Server-scoped delivery in networkStore: chat traffic and chat attachment
- * requests reach only connected peers that are members of the server.
+ * Server-scoped delivery in networkStore: chat traffic, chat attachment
+ * requests and typing indicators reach only connected peers that are members
+ * of the server.
  */
 import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
@@ -9,7 +10,7 @@ vi.mock('@tauri-apps/api/core',  () => ({ invoke: vi.fn().mockResolvedValue(true
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn().mockResolvedValue(() => {}) }))
 
 vi.mock('@/services/signalingService', () => ({
-  signalingService: { init: vi.fn(), connect: vi.fn(), disconnect: vi.fn(), send: vi.fn() },
+  signalingService: { init: vi.fn(), connect: vi.fn(), disconnect: vi.fn(), disconnectExtra: vi.fn().mockResolvedValue(undefined), send: vi.fn() },
 }))
 
 vi.mock('@/services/webrtcService', () => ({
@@ -46,7 +47,11 @@ vi.mock('@/stores/serversStore', () => ({ useServersStore: () => serversMock }))
 const messagesMock = vi.hoisted(() => ({ messages: {} as Record<string, Array<{ id: string; serverId: string }>> }))
 vi.mock('@/stores/messagesStore', () => ({ useMessagesStore: () => messagesMock }))
 
-const flush = () => new Promise(r => setTimeout(r, 5))
+vi.mock('@/stores/channelsStore', () => ({
+  useChannelsStore: () => ({ channels: { 'srv-1': [{ id: 'ch-1' }] } }),
+}))
+
+const flush = () => new Promise(r => setTimeout(r, 30))
 
 async function setup() {
   const { useNetworkStore } = await import('@/stores/networkStore')
@@ -114,5 +119,33 @@ describe('networkStore server-scoped delivery', () => {
     store.broadcastAttachmentWant('blake3:avatar', '')
 
     expect(webrtcService.broadcast).toHaveBeenCalledWith({ type: 'attachment_want', contentHash: 'blake3:avatar', messageId: '' })
+  })
+
+  it('typing indicators go only to members of the channel\'s server', async () => {
+    const { store, webrtcService } = await setup()
+    store.sendTypingStart('ch-1')
+    await flush()
+    store.sendTypingStop('ch-1')
+    await flush()
+
+    expect(webrtcService.broadcast).not.toHaveBeenCalled()
+    const calls = vi.mocked(webrtcService.broadcastWhere).mock.calls
+    expect(calls.map(([, data]) => data)).toEqual([
+      { type: 'typing_start', channelId: 'ch-1' },
+      { type: 'typing_stop', channelId: 'ch-1' },
+    ])
+    for (const [include] of calls) {
+      expect(include('user-bob')).toBe(true)
+      expect(include('user-mallory')).toBe(false)
+    }
+  })
+
+  it('a typing indicator for a channel in no known server is not sent', async () => {
+    const { store, webrtcService } = await setup()
+    store.sendTypingStart('ch-unknown')
+    await flush()
+
+    expect(webrtcService.broadcast).not.toHaveBeenCalled()
+    expect(webrtcService.broadcastWhere).not.toHaveBeenCalled()
   })
 })

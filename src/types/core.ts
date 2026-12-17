@@ -157,6 +157,23 @@ export interface ServerManifest {
     publicSignKey: string
     publicDHKey:   string
   }
+  /** Join proof for the joiner, signed by the admitting member (spec 11 §4.1). */
+  admission?: MemberAdmission
+}
+
+/**
+ * Proof that a member admitted a joiner (spec 11 §4.1). Signed by `admittedBy`
+ * over the joiner's user ID and keys; carried in the joiner's `member_join`.
+ */
+export interface MemberAdmission {
+  v:             1
+  serverId:      string
+  userId:        string
+  publicSignKey: string
+  publicDHKey:   string
+  admittedBy:    string
+  issuedAt:      string
+  sig:           string
 }
 
 // ── Peer invite (QR code / invite link) ───────────────────────────────────
