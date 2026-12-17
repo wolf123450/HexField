@@ -59,7 +59,10 @@ vi.mock('@/stores/serversStore', () => ({ useServersStore: () => serversMock }))
 vi.mock('@/stores/channelsStore', () => ({ useChannelsStore: () => ({ channels: { 'srv-1': [] } }) }))
 
 type OnData = (userId: string, data: unknown) => void
-const flush = () => new Promise(r => setTimeout(r, 10))
+// Wait for the host's reply to the joiner (manifest or denial) instead of a fixed
+// sleep: under full-suite load the handler's dynamic imports can take > 10 ms.
+const replied = (sendToPeer: ReturnType<typeof vi.fn>) =>
+  vi.waitFor(() => expect(sendToPeer).toHaveBeenCalledWith('user-joiner', expect.anything()), { timeout: 5000 })
 
 async function setup() {
   const { useNetworkStore } = await import('@/stores/networkStore')
@@ -86,7 +89,7 @@ describe('server_join_request (open mode)', () => {
   it('admits the joiner with the keys it sent and returns the admission in the manifest', async () => {
     const { onData, sendToPeer } = await setup()
     onData('user-joiner', request)
-    await flush()
+    await replied(sendToPeer)
 
     expect(serversMock.admitMember).toHaveBeenCalledWith({
       userId: 'user-joiner', serverId: 'srv-1', displayName: 'Joiner',
@@ -104,7 +107,7 @@ describe('server_join_request (open mode)', () => {
     serversMock.admitMember.mockResolvedValue({ ok: false, reason: 'key_conflict' })
     const { onData, sendToPeer } = await setup()
     onData('user-joiner', { ...request, publicSignKey: 'pk-impostor' })
-    await flush()
+    await replied(sendToPeer)
 
     expect(sendToPeer).toHaveBeenCalledWith('user-joiner', expect.objectContaining({
       type: 'server_join_denied', reason: 'key_conflict',
@@ -116,7 +119,7 @@ describe('server_join_request (open mode)', () => {
     serversMock.validateInviteToken.mockResolvedValue('not_found')
     const { onData, sendToPeer } = await setup()
     onData('user-joiner', request)
-    await flush()
+    await replied(sendToPeer)
 
     expect(serversMock.admitMember).not.toHaveBeenCalled()
     expect(sendToPeer).toHaveBeenCalledWith('user-joiner', expect.objectContaining({ type: 'server_join_denied', reason: 'not_found' }))
