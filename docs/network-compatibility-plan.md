@@ -331,6 +331,59 @@ laptop sleep, the host restarting.
   - `rebind`: `conntrack -F` in a NAT namespace mid-session.
   - `host-restart`: kill and relaunch the host probe.
 
+**Done** (`feat/net-reconnect`):
+
+- **ICE restart** (`webrtc_manager.rs`, `spawn_ice_restart`). When an
+  established PC goes `disconnected`, the side that made the PC's first offer
+  waits 2 s, then re-offers on the same PC with `ice_restart`, up to four times
+  (4/8/16/16 s apart) while the PC stays `disconnected`. Only the original
+  offerer restarts, so the sides never send restart offers at once. Local
+  candidates are held until the restart offer is emitted (webrtc-rs gathers
+  inside `create_offer`), and remote candidates are queued until the answer is
+  applied. `failed` still ends the PC; the reconnect below takes over.
+  - `handle_offer` reuses the existing PC for any offer with the same DTLS
+    fingerprint while the PC is not `Closed` (a restart arrives while ICE is
+    down). `handle_answer` re-offers on a fresh PC when the answer's
+    fingerprint differs from the applied remote description: the remote
+    restarted and answered from a new PC.
+- **Dead data channel**: the data channel's `on_close` (remote closed it, or
+  its SCTP association ended) removes the entry, emits `webrtc_disconnected`
+  and closes the PC, unless the connection was being replaced. Each connection
+  reports its end at most once (`ConnState::retire`). In the lab a 5 s link
+  flap ends the SCTP association (`sending payload data in non-Established
+  state`), so the flap row recovers through this path and a reconnect.
+- **Reconnect with backoff** (`src/utils/peerReconnect.ts`, wired in
+  `networkStore.ts`). After `webrtc_disconnected`, or a heartbeat timeout on a
+  peer that still looks connected, the side with the lower user ID (the mDNS
+  rule) re-offers after 2, 4, 8, … 60 s (±20 % jitter, 8 attempts). It skips
+  peers it no longer shares a server with (kicked, banned) and stops on
+  `disconnect()`. The offer goes out through `signal_send` (LAN route, then
+  rendezvous); peer relay is out of scope (see below).
+- **Probe** `--duration <s>` (and `--reconnect-after-secs`, default 25):
+  pings every second, reconnects like the app (re-dials the signal server when
+  its route is gone), and reports `reconnects`, `ice_restarts`,
+  `reconnect_attempts`, `downtime_ms`, `max_gap_ms` and `recovered`.
+- **Lab rows** (event column in `netlab.sh`). `rebind` starves natA's UDP
+  mappings (1 s timeout, UDP dropped before conntrack for 3 s) instead of
+  `conntrack -F`: that needs the conntrack tool and also flushes the TCP
+  signal connection.
+
+Lab, 5 runs per row (one full matrix, 17/17 as expected, plus 4 runs of
+the event rows); every run recovered:
+
+| Row | Recovered | Downtime | How |
+|---|---|---|---|
+| `cone-fwd-stun-flap` | 5/5 | ~6.7 s | SCTP ends during the outage → data channel `on_close` → reconnect (2nd attempt, the 1st falls inside the outage) |
+| `symA-coneB-fwd-turn-rebind` | 5/5 | 9–15 s | one ICE restart, same PC and data channel (the rest is SCTP retransmit backoff) |
+| `symA-symB-fwd-relay-rebind` | 5/5 | ~26 s | relay-only ICE only reports `disconnected` after 25 s, so the heartbeat timeout (25 s) reconnects first |
+| `cone-fwd-stun-host-restart` | 5/5 | ~5 s | signal route lost → re-dial (refused while the host is down) → fresh offer |
+
+Open: a two-instance manual test (Wi-Fi ↔ hotspot, sleep/wake, restart one
+instance); answers are not correlated with offers (a late answer to a
+replaced offer can hit the newer PC; the fingerprint check in `handle_answer`
+turns it into one extra re-offer); relay-only PCs detect a dead path only
+after 25 s (`RELAY_ICE_DISCONNECTED`); no peer-relay signaling path.
+
 ### 5. UDP-blocked networks
 
 *Fixes:* corporate and guest networks that allow only TCP 80/443.

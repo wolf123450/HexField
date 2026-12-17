@@ -71,6 +71,20 @@ For a longer echo window (for example to see the watchdog reconnect), add
 `--ping-timeout-secs 150` to `PROBE_ARGS`; the result's `reconnects` counts
 reconnects during the echo stage.
 
+### Recovery rows (plan step 4)
+
+The optional tenth column is an event: `flap`, `rebind` or `host-restart`
+(see the top of `netlab.sh`). An event row runs the joiner with
+`--duration 60 --ping-interval-ms 1000` and injects the event 15 s after the
+joiner starts (`RECOVERY_SECS`, `EVENT_AT`). The row passes when echoes flow
+again at the end of the run (`recovered`). The result also reports
+`reconnects` (new data channels), `ice_restarts` (restart offers on the same
+PC), `reconnect_attempts`, `downtime_ms` and `max_gap_ms`.
+
+```bash
+sudo PROBE=… bash scripts/netlab/netlab.sh case rb symmetric cone yes turn - pass relay route rebind
+```
+
 ## Reading the matrix
 
 Each row has an expected outcome that matches what the code does **today**. The
@@ -123,6 +137,11 @@ the host's LAN address, just like an invite created behind an unmapped NAT.
   connect in about 2.1 s without the relay-only retry. An earlier failure here
   was a lab fault, not a webrtc-rs bug (see the default-route gotcha above and
   plan step 3b).
+- Recovery after network changes (plan step 4, event rows): a 5 s link flap
+  ends the SCTP association, and the probe reconnects in ~7 s; a NAT rebind
+  behind a mixed TURN connection is fixed by one ICE restart on the same PC
+  (9–15 s); a relay-only connection only notices after 25 s and reconnects;
+  a host restart reconnects in ~5 s. 5/5 runs each.
 - If the TURN server stops relaying after a failed send (row
   `symA-symB-fwd-turn-noroute`), the offerer retries with relay-only ICE after
   15 s (`RELAY_RETRY_AFTER` in `webrtc_manager.rs`) and connects at about 17 s
