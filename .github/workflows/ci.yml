@@ -6,6 +6,11 @@ on:
   pull_request:
     branches: [main]
 
+# CMake 4 on the runners rejects the opus CMakeLists bundled by audiopus_sys
+# (cmake_minimum_required < 3.5). See CLAUDE.md Known Pitfalls.
+env:
+  CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+
 jobs:
   frontend:
     name: Frontend (type-check + build)
