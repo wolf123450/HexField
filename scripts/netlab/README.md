@@ -55,6 +55,27 @@ Only one lab run can use the namespaces at a time. Wrap runs in
 a run is killed mid-case, its `turnserver` can keep the lock's file
 descriptor open, and the next `flock` waits until that `turnserver` is killed.
 
+### Private instance (runs in parallel with the shared lab)
+
+`unshare` gives a run its own network, mount and PID namespaces, so it has its
+own `/run/netns`, `/tmp` (and lock) and process list. Kill the `unshare`
+child to stop a run; its namespaces go away with it. One catch: `down` in
+the shared lab runs `pkill -f "turnserver.*netlab"`, and the host PID
+namespace sees the private `turnserver` too. Use a copy of the script with
+another coturn realm, so that pattern does not match:
+
+```bash
+sed -e 's/--realm=netlab/--realm=hfisolab/' -e 's/turnserver\.\*netlab/turnserver.*hfisolab/' \
+  scripts/netlab/netlab.sh > /root/lab.sh
+sudo unshare --net --mount --pid --fork --mount-proc bash -c '
+  mount --make-rprivate / && mkdir -p /run/netns && mount -t tmpfs tmpfs /run/netns &&
+  mount -t tmpfs tmpfs /tmp && ip link set lo up &&
+  PROBE=… OUT=/root/lab-out bash /root/lab.sh case mycase cone cone yes stun "delay 100ms" any direct'
+```
+
+Several private instances can run at once (each takes about one core). Give
+each its own `OUT`: every case writes `$OUT/coturn.log`.
+
 ### Clock-step recipe (libfaketime)
 
 Steps the joiner's wall clock back while it runs; the monotonic clock (tokio
@@ -113,9 +134,18 @@ the host's LAN address, just like an invite created behind an unmapped NAT.
     watchdog in `webrtc_manager.rs` (~80 s) stays as a safety net.
   - With a clock step injected (clock-step recipe above) the unpatched build stalls in
     10/10 runs and the patched build passes 10/10. At the matrix settings the
-    stall did not reproduce this batch (relay-loss 20/20 in both builds), so
-    the loss rows stay `any`; the remaining `cone-fwd-stun-lossy` failures
-    are connect-stage (`ice`/`sctp`). Numbers: plan step 6a.
+    stall did not reproduce (relay-loss 20/20 in both builds).
+  - A second webrtc-sctp bug (also patched): the delayed-ack timer could not
+    be restarted after it fired, so every second single message waited for a
+    T3-rtx timeout instead of a SACK (14 spurious timeouts in 30 pings at
+    400 ms RTT; 0 with the patch).
+  - `symA-symB-fwd-relay-loss` is `pass` (CI 20/20 since the first patch, lab
+    20/20). `cone-fwd-stun-lossy` stays `any` (about 18/20): its failures are
+    connect-stage. `ice`: webrtc-ice sends one STUN Binding request per server,
+    with no retransmit, so a lost one leaves a peer without a srflx candidate
+    (look for `could not get server reflexive address` in `<case>.*.err`).
+    `sctp` (rarer): a lost DTLS final flight, fixed in webrtc 0.17.4.
+    Numbers: plan step 6a.
 
 - Joins with no port forward fail at the signaling stage, before WebRTC starts.
 - Symmetric NAT on either side fails with STUN only, as expected.

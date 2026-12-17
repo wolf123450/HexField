@@ -118,4 +118,10 @@ If `webrtc` is bumped while the patch is kept, re-vendor the matching
 versions match, and cargo prints `Patch webrtc-sctp ... was not used` otherwise.
 Check with `cargo tree -i webrtc-sctp` (the path must point here).
 
+Tried on 0.17.4 (2026-12-16, experiment only): `git diff <vendor commit> HEAD --
+src-tauri/patches/webrtc-sctp/src` applies to the 0.17.4 crate with `patch -p4`
+(offsets only). The bad-SACK test helper `sack_test_association` then needs
+`mtu: 0,` in its `Config` (0.17.4 added the field). Result: 143 tests pass,
+plus the same 2 `fuzz_artifact_test` failures, and the app builds.
+
 Draft upstream issue and PR text: `docs/upstream/webrtc-sctp-sack.md`.

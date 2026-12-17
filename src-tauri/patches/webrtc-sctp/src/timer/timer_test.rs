@@ -108,7 +108,11 @@ mod test_ack_timer {
             assert!(rt.start(), "restart should succeed");
         }
         sleep(Duration::from_millis(5)).await;
-        assert_eq!(ncbs.load(Ordering::SeqCst), 0, "stale timeout must be dropped");
+        assert_eq!(
+            ncbs.load(Ordering::SeqCst),
+            0,
+            "stale timeout must be dropped"
+        );
         assert!(rt.is_running(), "the new timer must stay armed");
 
         sleep(interval * 4).await;
@@ -342,7 +346,11 @@ mod test_rtx_timer {
             assert!(rt.start(1000).await, "restart should be accepted");
         }
         sleep(Duration::from_millis(20)).await;
-        assert_eq!(ncbs.load(Ordering::SeqCst), 0, "stale timeout must be dropped");
+        assert_eq!(
+            ncbs.load(Ordering::SeqCst),
+            0,
+            "stale timeout must be dropped"
+        );
         assert!(rt.is_running().await, "the new timer must stay armed");
 
         rt.stop().await;

@@ -220,16 +220,14 @@ cmd_case() { # see usage
 # name | natA | natB | forward | ice | netem | expected | connection type (checked when it passes) | [route|noroute]
 # Expectations document today's behaviour; flip a row when a fix lands.
 #   cone-nofwd-stun      → rendezvous fallback for invites without a port forward
-#   *-loss / *-lossy     → `any` (step 6a). webrtc-sctp 0.17.1 could desync its ack point
-#                          after one bad SACK and stall the data channel for good; the app
-#                          now builds a patched copy (src-tauri/patches/webrtc-sctp), and a
-#                          buffered_amount() watchdog (~80 s, webrtc_manager.rs) stays as a
-#                          safety net. With an injected clock step (README recipe) the old
-#                          code stalls 10/10 and the patch passes 10/10, but at these rows'
-#                          settings the stall did not reproduce this batch (relay-loss 20/20
-#                          in both builds; earlier batches 14/20, 7/10), so the rows stay
-#                          `any` until CI shows they hold. cone-fwd-stun-lossy's remaining
-#                          failures are connect-stage (`ice`/`sctp`, 3/20).
+#   *-loss / *-lossy     → step 6a. The app builds a patched webrtc-sctp
+#                          (src-tauri/patches/webrtc-sctp: SACK desync, delayed-ack timer);
+#                          a buffered_amount() watchdog (~80 s, webrtc_manager.rs) stays as a
+#                          safety net. symA-symB-fwd-relay-loss is `pass` (CI 20/20 since the
+#                          patch, lab 20/20). cone-fwd-stun-lossy stays `any` (about 18/20):
+#                          webrtc-ice sends one STUN Binding request with no retransmit, so
+#                          a lost one leaves a peer without srflx (`ice`); rarer DTLS
+#                          final-flight loss (`sctp`, fixed in webrtc 0.17.4).
 #   *-turn (symmetric)   → direct ICE over mixed candidates, connect_ms ≈ 2 s,
 #                          relay_retry false (the selected pair is usually one
 #                          peer's host/srflx candidate to the other's relay)
@@ -247,7 +245,7 @@ CASES=(
   "symA-symB-fwd-stun        symmetric symmetric yes stun  -                         fail -"
   "cone-fwd-relay            cone      cone      yes relay -                         pass relay"
   "symA-symB-fwd-relay       symmetric symmetric yes relay -                         pass relay"
-  "symA-symB-fwd-relay-loss  symmetric symmetric yes relay delay_60ms_loss_2%        any  relay"
+  "symA-symB-fwd-relay-loss  symmetric symmetric yes relay delay_60ms_loss_2%        pass relay"
   "cone-fwd-turn             cone      cone      yes turn  -                         pass direct"
   "symA-symB-fwd-turn        symmetric symmetric yes turn  -                         pass relay"
   "symA-coneB-fwd-turn       symmetric cone      yes turn  -                         pass relay"
