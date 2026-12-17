@@ -3,7 +3,7 @@ import { ref, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { signalingService } from '@/services/signalingService'
-import type { SignalPayload } from '@/services/signalingService'
+import type { SignalPayload, ExtraSignalState } from '@/services/signalingService'
 import { WebRTCService, webrtcService } from '@/services/webrtcService'
 import type { ConnectionType } from '@/services/webrtcService'
 import { startSync, handleSyncMessage, setSendFn } from '@/services/syncService'
@@ -22,6 +22,8 @@ import {
   isValidVoiceJoin,
 } from '@/utils/peerValidator'
 import { logger } from '@/utils/logger'
+import { PeerReconnector } from '@/utils/peerReconnect'
+import { rendezvousWsUrl, sameRendezvous } from '@/utils/rendezvousUrl'
 
 export type SignalingState = 'disconnected' | 'connecting' | 'connected' | 'error'
 
@@ -64,6 +66,13 @@ export const useNetworkStore = defineStore('network', () => {
    * whenever that is set.
    */
   let _rendezvousUrlOverride: string | null = null
+  /** Base URL of the server the primary rendezvous WebSocket was opened to. */
+  let _connectedRendezvousUrl: string | null = null
+  /**
+   * Waiters for extra (join-time) rendezvous connections, keyed by /ws URL:
+   * settled by `signal_extra_state` events.
+   */
+  const _extraRendezvousWaiters = new Map<string, Array<{ resolve: () => void; reject: (e: Error) => void }>>()
   /** TURN credentials obtained from rendezvous server. */
   let _turnCredentials: { urls: string[]; username: string; credential: string } | null = null
   /** Re-fetches TURN credentials before they expire. */
@@ -120,6 +129,27 @@ export const useNetworkStore = defineStore('network', () => {
     return peerConnectionTypes.value[userId] === 'relay'
   }
 
+  function heartbeatTimeoutFor(userId: string): number {
+    return isRelayed(userId) ? RELAYED_HEARTBEAT_TIMEOUT_MS : HEARTBEAT_TIMEOUT_MS
+  }
+
+  // ── Peer reconnect (network-compatibility-plan step 4) ────────────────────
+  // After a disconnect or a heartbeat timeout, the lower-ID side re-offers
+  // with backoff (src/utils/peerReconnect.ts).
+  let _localUserId: string | null = null
+  const peerReconnector = new PeerReconnector({
+    localUserId: () => _localUserId,
+    isHealthy: (peerId) => connectedPeers.value.includes(peerId)
+      && Date.now() - (lastHeartbeatFrom.get(peerId) ?? 0) <= heartbeatTimeoutFor(peerId),
+    shouldReconnect: async (peerId) => {
+      const { useServersStore } = await import('./serversStore')
+      const serversStore = useServersStore()
+      return serversStore.joinedServerIds.some(sid => peerId in (serversStore.members[sid] ?? {}))
+    },
+    connect: (peerId) => connectToPeer(peerId),
+    log: (message) => logger.info('network', message),
+  })
+
   function startHeartbeat() {
     if (heartbeatTimer) return
     heartbeatTimer = setInterval(async () => {
@@ -150,9 +180,10 @@ export const useNetworkStore = defineStore('network', () => {
       const serversStore = useServersStore()
       for (const peerId of [...connectedPeers.value]) {
         const last = lastHeartbeatFrom.get(peerId) ?? 0
-        const timeout = isRelayed(peerId) ? RELAYED_HEARTBEAT_TIMEOUT_MS : HEARTBEAT_TIMEOUT_MS
-        if (now - last > timeout) {
+        if (now - last > heartbeatTimeoutFor(peerId)) {
           handlePresenceUpdate(peerId, { status: 'offline' })
+          // The PC may still look connected while nothing gets through: re-offer.
+          peerReconnector.schedule(peerId, 'heartbeat timeout')
         }
       }
       // Also mark any non-connected peer that still shows online in any server.
@@ -181,11 +212,13 @@ export const useNetworkStore = defineStore('network', () => {
   async function init(localUserId: string) {
     if (initialized) return
     initialized = true
+    _localUserId = localUserId
 
     // Initialize signalingService with handlers
     await signalingService.init(
       handleSignalMessage,
       handleStateChange,
+      handleExtraState,
     )
 
     // Give syncService a way to send to peers
@@ -219,6 +252,8 @@ export const useNetworkStore = defineStore('network', () => {
         const { [userId]: _previous, ...otherTypes } = peerConnectionTypes.value
         peerConnectionTypes.value = connectionType ? { ...otherTypes, [userId]: connectionType } : otherTypes
         logger.info('network', 'peer connected:', userId, connectionType ?? '')
+        peerReconnector.resume()
+        peerReconnector.connected(userId)
         // Gossip identity first — member keys must be queued on the data channel
         // before startSync sends sync_neg_init, so the remote decrypts our messages
         // in the right order (SCTP preserves send order).
@@ -255,6 +290,7 @@ export const useNetworkStore = defineStore('network', () => {
         handlePresenceUpdate(userId, { status: 'offline' })
         // Clean up voice state if the peer disconnects
         handleVoicePeerDisconnect(userId)
+        peerReconnector.schedule(userId, 'disconnected')
       },
     )
 
@@ -339,6 +375,10 @@ export const useNetworkStore = defineStore('network', () => {
       logger.info('webrtc', 'no direct path to', payload.userId, '— retrying via TURN relay')
     }).catch(e => logger.warn('webrtc', 'webrtc_relay_retry listen failed:', e))
 
+    listen<{ userId: string; attempt: number }>('webrtc_ice_restart', ({ payload }) => {
+      logger.info('webrtc', 'ICE to', payload.userId, 'disconnected — ICE restart, attempt', payload.attempt)
+    }).catch(e => logger.warn('webrtc', 'webrtc_ice_restart listen failed:', e))
+
     listen<{ to: string; sdp: string }>('webrtc_answer', ({ payload }) => {
       sendSignal({ type: 'signal_answer', to: payload.to, from: localUserId, sdp: payload.sdp })
         .catch(e => logger.warn('webrtc', 'relay webrtc_answer error:', e))
@@ -419,9 +459,8 @@ export const useNetworkStore = defineStore('network', () => {
     // Connect WebSocket through the WS signaling relay. The token goes in the
     // Authorization header of the upgrade (never the URL); the server takes
     // the user ID from it.
-    const wsScheme = rendezvousUrl.startsWith('https') ? 'wss' : 'ws'
-    const wsBase = rendezvousUrl.replace(/^https?/, wsScheme)
-    await signalingService.connect(`${wsBase}/ws`, token)
+    await signalingService.connect(rendezvousWsUrl(rendezvousUrl), token)
+    _connectedRendezvousUrl = rendezvousUrl
     logger.info('network', 'Connected to rendezvous WS')
     scheduleSessionRefresh(rendezvousUrl, localUserId)
 
@@ -434,6 +473,21 @@ export const useNetworkStore = defineStore('network', () => {
    * session token used for `/ws` and as `Authorization: Bearer` on REST calls.
    */
   async function authenticateRendezvous(rendezvousUrl: string, localUserId: string): Promise<string> {
+    const { token, expiresAt } = await requestRendezvousToken(rendezvousUrl, localUserId)
+    _rendezvousToken = token
+    _rendezvousTokenExpiresAt = expiresAt
+    logger.info('network', 'Authenticated with rendezvous server')
+    return token
+  }
+
+  /**
+   * The challenge/verify exchange itself, without storing the token: also
+   * used for extra (join-time) connections, whose tokens must not replace
+   * the primary connection's.
+   */
+  async function requestRendezvousToken(
+    rendezvousUrl: string, localUserId: string,
+  ): Promise<{ token: string; expiresAt: number | null }> {
     const { useIdentityStore } = await import('./identityStore')
     const identityStore = useIdentityStore()
 
@@ -471,10 +525,7 @@ export const useNetworkStore = defineStore('network', () => {
     if (!verifyResp.ok) throw new Error('Auth verify failed')
     const { token, expires_at } = await verifyResp.json()
     if (typeof token !== 'string' || !token) throw new Error('Auth verify returned no token')
-    _rendezvousToken = token
-    _rendezvousTokenExpiresAt = typeof expires_at === 'number' ? expires_at : null
-    logger.info('network', 'Authenticated with rendezvous server')
-    return token
+    return { token, expiresAt: typeof expires_at === 'number' ? expires_at : null }
   }
 
   /**
@@ -548,15 +599,25 @@ export const useNetworkStore = defineStore('network', () => {
    * on the Rust side can route the offer/answer/ICE exchange through it
    * instead of a direct LAN connection.
    *
-   * A no-op if signaling is already connected (e.g. this app already has its
-   * own rendezvous server configured and connected at startup). Otherwise
-   * connects using `url` — normally the invite's `rendezvous` field — falling
-   * back to the locally configured rendezvousServerUrl if `url` is empty.
-   * Throws if neither is available, or if the connection can't be confirmed
-   * within `timeoutMs`.
+   * If signaling is already connected, the existing connection is reused
+   * when it goes to the invite's server (or the invite names none). When the
+   * invite names a different server, an extra connection to that server is
+   * opened next to the primary one and signals to `peerId` (the inviter) go
+   * through it; the primary connection is left alone.
+   *
+   * Otherwise connects using `url` — normally the invite's `rendezvous`
+   * field — falling back to the locally configured rendezvousServerUrl if
+   * `url` is empty. Throws if neither is available, or if the connection
+   * can't be confirmed within `timeoutMs`.
    */
-  async function connectRendezvousForJoin(localUserId: string, url: string | undefined, timeoutMs = 8000): Promise<void> {
-    if (signalingState.value === 'connected') return
+  async function connectRendezvousForJoin(
+    localUserId: string, url: string | undefined, peerId?: string, timeoutMs = 8000,
+  ): Promise<void> {
+    if (signalingState.value === 'connected') {
+      if (!url || !peerId || sameRendezvous(url, _connectedRendezvousUrl)) return
+      await connectExtraRendezvous(localUserId, url, peerId, timeoutMs)
+      return
+    }
 
     let target = url
     if (!target) {
@@ -568,6 +629,64 @@ export const useNetworkStore = defineStore('network', () => {
     _rendezvousUrlOverride = target
     await connectToRendezvous(localUserId)
     await waitForConnected(timeoutMs)
+  }
+
+  /**
+   * Open an extra rendezvous connection to `url` that carries the signals
+   * to `peerId`, and wait until it is open. Its session token is kept apart
+   * from the primary one. The connection stays open until `disconnect()`, so
+   * later renegotiations (voice, video) with that peer still reach it; it is
+   * not reconnected if the server drops it.
+   */
+  async function connectExtraRendezvous(localUserId: string, url: string, peerId: string, timeoutMs: number) {
+    const { token } = await requestRendezvousToken(url, localUserId)
+    const wsUrl = rendezvousWsUrl(url)
+    const opened = waitForExtraRendezvous(wsUrl, timeoutMs)
+    try {
+      await signalingService.connectExtra(wsUrl, token, [peerId])
+    } catch (e) {
+      opened.catch(() => {})
+      settleExtraWaiters(wsUrl, new Error('Could not open the connection to the invite\'s rendezvous server'))
+      throw e
+    }
+    await opened
+    logger.info('network', 'Connected to the invite\'s rendezvous server for', peerId)
+  }
+
+  function waitForExtraRendezvous(wsUrl: string, timeoutMs: number): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        settleExtraWaiters(wsUrl, new Error('Signaling connection timed out'))
+      }, timeoutMs)
+      const list = _extraRendezvousWaiters.get(wsUrl) ?? []
+      list.push({
+        resolve: () => { clearTimeout(timer); resolve() },
+        reject:  (e) => { clearTimeout(timer); reject(e) },
+      })
+      _extraRendezvousWaiters.set(wsUrl, list)
+    })
+  }
+
+  /** Resolve (no error) or reject every waiter for `wsUrl`. */
+  function settleExtraWaiters(wsUrl: string, error?: Error) {
+    const list = _extraRendezvousWaiters.get(wsUrl)
+    if (!list) return
+    _extraRendezvousWaiters.delete(wsUrl)
+    for (const w of list) {
+      if (error) w.reject(error)
+      else w.resolve()
+    }
+  }
+
+  function handleExtraState({ url, state }: ExtraSignalState) {
+    logger.debug('network', `extra rendezvous ${url}: ${state}`)
+    if (state === 'connected') settleExtraWaiters(url)
+    else if (state === 'error' || state === 'disconnected') {
+      settleExtraWaiters(url, new Error(
+        state === 'error' ? 'Could not reach the invite\'s rendezvous server' : 'The invite\'s rendezvous server closed the connection',
+      ))
+      if (state === 'disconnected') logger.warn('network', 'Extra rendezvous connection closed:', url)
+    }
   }
 
   /**
@@ -618,6 +737,11 @@ export const useNetworkStore = defineStore('network', () => {
       sessionRefreshTimer = null
     }
     _rendezvousUrlOverride = null
+    _connectedRendezvousUrl = null
+    for (const wsUrl of [..._extraRendezvousWaiters.keys()]) {
+      settleExtraWaiters(wsUrl, new Error('Disconnected'))
+    }
+    signalingService.disconnectExtra().catch(() => {})
     serverUrl.value = ''
     if (reconnectTimer) {
       clearTimeout(reconnectTimer)
@@ -629,6 +753,7 @@ export const useNetworkStore = defineStore('network', () => {
       turnRefreshTimer = null
     }
     reconnectAttempt.value = 0
+    peerReconnector.stop()
     webrtcService.destroyAll()
     connectedPeers.value = []
     // Remove UPnP port mapping (non-fatal)
@@ -679,12 +804,43 @@ export const useNetworkStore = defineStore('network', () => {
 
   // ── Typing indicators ──────────────────────────────────────────────────────
 
+  /**
+   * Typing indicators go only to members of the channel's server. A channel we
+   * cannot place in a server sends nothing.
+   */
   function sendTypingStart(channelId: string) {
-    broadcast({ type: 'typing_start', channelId })
+    sendTypingToServer({ type: 'typing_start', channelId })
   }
 
   function sendTypingStop(channelId: string) {
-    broadcast({ type: 'typing_stop', channelId })
+    sendTypingToServer({ type: 'typing_stop', channelId })
+  }
+
+  function sendTypingToServer(payload: { type: 'typing_start' | 'typing_stop'; channelId: string }) {
+    findChannelServerId(payload.channelId)
+      .then(serverId => {
+        if (serverId) return broadcastToServer(serverId, payload)
+        logger.warn('network', payload.type, ': channel', payload.channelId, 'is not in a known server, not sent')
+      })
+      .catch(e => logger.warn('network', payload.type, 'error:', e))
+  }
+
+  async function findChannelServerId(channelId: string): Promise<string | null> {
+    const { useChannelsStore } = await import('./channelsStore')
+    for (const [serverId, list] of Object.entries(useChannelsStore().channels)) {
+      if (list.some(c => c.id === channelId)) return serverId
+    }
+    return null
+  }
+
+  /** True when we joined the server that owns `channelId` and `userId` is a member of it. */
+  async function sharesChannelServer(userId: string, channelId: string): Promise<boolean> {
+    const serverId = await findChannelServerId(channelId)
+    if (!serverId) return false
+    const { useServersStore } = await import('./serversStore')
+    const serversStore = useServersStore()
+    return serversStore.joinedServerIds.includes(serverId)
+      && await serversStore.isServerMember(serverId, userId)
   }
 
   function getTypingUsers(channelId: string): string[] {
@@ -787,7 +943,12 @@ export const useNetworkStore = defineStore('network', () => {
         break
       case 'typing_start':
         if (!isValidTypingStart(msg)) { logger.warn('network', 'invalid typing_start from', userId); return }
-        handleTypingStart(userId, msg.channelId as string)
+        sharesChannelServer(userId, msg.channelId as string)
+          .then(ok => {
+            if (ok) handleTypingStart(userId, msg.channelId as string)
+            else logger.warn('network', 'typing_start from', userId, 'for a channel outside our shared servers, dropped')
+          })
+          .catch(e => logger.warn('network', 'typing_start error:', e))
         break
       case 'typing_stop':
         handleTypingStopEvent(userId)
@@ -899,8 +1060,18 @@ export const useNetworkStore = defineStore('network', () => {
   }
 
   async function handleMutationMessage(fromUserId: string, msg: Record<string, unknown>) {
-    const raw = msg.mutation as Record<string, unknown>
+    let raw = msg.mutation as Record<string, unknown>
     if (!raw || typeof raw !== 'object') return
+    if (raw.type === 'edit') {
+      // Edit text and its signature arrive only inside envelopes (spec 08 §4.2).
+      const { useMessagesStore } = await import('./messagesStore')
+      const opened = await useMessagesStore().openEditMutation(msg.serverId, raw, msg.envelopes)
+      if (!opened) {
+        logger.warn('network', 'edit from', fromUserId, 'rejected: no envelope for us opens')
+        return
+      }
+      raw = opened
+    }
     // Signature + authorship checks (spec 08 §5). Only an authorized mutation is
     // applied, and only then is it marked verified.
     const { authorizeMutation, wireToUnverifiedMutation } = await import('@/services/mutationAuth')
@@ -1354,23 +1525,69 @@ export const useNetworkStore = defineStore('network', () => {
     return null
   }
 
+  /** `blake3:<hex>` or bare hex → bare 64-char lowercase hex, or null when malformed. */
+  function attachmentHashHex(contentHash: unknown): string | null {
+    if (typeof contentHash !== 'string') return null
+    const hex = contentHash.startsWith('blake3:') ? contentHash.slice('blake3:'.length) : contentHash
+    return /^[0-9a-f]{64}$/.test(hex) ? hex : null
+  }
+
+  // Seeding decisions per `peer|hash`, so a burst of chunk requests costs one lookup.
+  const ATTACHMENT_ACCESS_TTL_MS = 30_000
+  const attachmentAccess = new Map<string, { ok: boolean; at: number }>()
+
+  /**
+   * True when `peerId` may fetch `hashHex` from us: we and the peer share a
+   * server where the file is in use (a chat attachment, a member avatar or
+   * banner, or a server avatar; spec 12). Our own avatar and banner count as
+   * in use in every server we joined.
+   */
+  async function peerMayFetchAttachment(peerId: string, hashHex: string): Promise<boolean> {
+    const key = `${peerId}|${hashHex}`
+    const cached = attachmentAccess.get(key)
+    if (cached && Date.now() - cached.at < ATTACHMENT_ACCESS_TTL_MS) return cached.ok
+
+    const { useIdentityStore } = await import('./identityStore')
+    const { useServersStore } = await import('./serversStore')
+    const identityStore = useIdentityStore()
+    const serversStore  = useServersStore()
+    const found = await invoke<string[]>('attachment_server_ids', { contentHash: hashHex })
+    const serverIds = new Set(Array.isArray(found) ? found : [])
+    const own = [identityStore.avatarHash, identityStore.bannerHash].map(h => attachmentHashHex(h))
+    if (own.includes(hashHex)) serversStore.joinedServerIds.forEach(id => serverIds.add(id))
+    let ok = false
+    for (const serverId of serverIds) {
+      if (serversStore.joinedServerIds.includes(serverId) && await serversStore.isServerMember(serverId, peerId)) {
+        ok = true
+        break
+      }
+    }
+    if (attachmentAccess.size > 1000) attachmentAccess.clear()
+    attachmentAccess.set(key, { ok, at: Date.now() })
+    return ok
+  }
+
   /**
    * A peer is asking whether we have `contentHash`.
-   * Called for broadcast — send back `attachment_have` if we hold it.
+   * Called for broadcast — send back `attachment_have` if we hold it and the
+   * peer shares a server where it is in use.
    */
   async function handleAttachmentWant(fromUserId: string, msg: Record<string, unknown>) {
     const contentHash = msg.contentHash as string
-    if (!contentHash) return
+    const hashHex = attachmentHashHex(contentHash)
+    if (!hashHex) return
     // Relay policy: full attachments never travel over a TURN relay.
     if (isRelayed(fromUserId)) return
-    const hashHex = contentHash.replace('blake3:', '')
     const have = await invoke<boolean>('has_attachment', { contentHash: hashHex })
-    if (have) {
-      webrtcService.sendToPeer(fromUserId, {
-        type: 'attachment_have',
-        contentHash,
-      })
+    if (!have) return
+    if (!await peerMayFetchAttachment(fromUserId, hashHex)) {
+      logger.info('network', 'not offering', hashHex, 'to', fromUserId, '(no shared server uses it)')
+      return
     }
+    webrtcService.sendToPeer(fromUserId, {
+      type: 'attachment_have',
+      contentHash,
+    })
   }
 
   /**
@@ -1378,11 +1595,10 @@ export const useNetworkStore = defineStore('network', () => {
    * request missing chunks.
    */
   function handleAttachmentHave(fromUserId: string, msg: Record<string, unknown>) {
-    const contentHash = msg.contentHash as string
-    if (!contentHash) return
+    const hashHex = attachmentHashHex(msg.contentHash)
+    if (!hashHex) return
     // Relay policy: don't download from a peer we only reach through a relay.
     if (isRelayed(fromUserId)) return
-    const hashHex = contentHash.replace('blake3:', '')
     attachmentService.addSeeder(hashHex, fromUserId)
   }
 
@@ -1392,13 +1608,18 @@ export const useNetworkStore = defineStore('network', () => {
   async function handleAttachmentChunkRequest(fromUserId: string, msg: Record<string, unknown>) {
     const contentHash = msg.contentHash as string
     const indices = msg.chunkIndices as number[]
-    if (!contentHash || !Array.isArray(indices)) return
+    const hashHex = attachmentHashHex(contentHash)
+    if (!hashHex || !Array.isArray(indices)) return
     if (isRelayed(fromUserId)) {
       logger.info('network', 'refusing attachment chunks to relayed peer', fromUserId, '(relay policy)')
       return
     }
-    const hashHex = contentHash.replace('blake3:', '')
+    if (!await peerMayFetchAttachment(fromUserId, hashHex)) {
+      logger.warn('network', 'refusing attachment chunks of', hashHex, 'to', fromUserId, '(no shared server uses it)')
+      return
+    }
     for (const idx of indices) {
+      if (!Number.isInteger(idx) || idx < 0) continue
       const data = await attachmentService.readChunkForSeeding(hashHex, idx)
       if (data) {
         webrtcService.sendToPeer(fromUserId, {
@@ -1415,12 +1636,13 @@ export const useNetworkStore = defineStore('network', () => {
    * An inbound chunk for an ongoing download.
    */
   async function handleAttachmentChunk(msg: Record<string, unknown>) {
-    const contentHash = msg.contentHash as string
     const chunkIndex  = msg.chunkIndex  as number
     const data        = msg.data        as number[]
     const totalChunks = msg.totalChunks as number | undefined
-    if (!contentHash || typeof chunkIndex !== 'number' || !Array.isArray(data)) return
-    const hashHex = contentHash.replace('blake3:', '')
+    const hashHex = attachmentHashHex(msg.contentHash)
+    if (!hashHex || !Number.isInteger(chunkIndex) || chunkIndex < 0 || !Array.isArray(data)) return
+    // Only chunks of a download we started are written to disk.
+    if (!attachmentService.isDownloading(hashHex)) return
     // totalChunks may not be in the message (older clients) — fall back to 0 and let Rust work it out
     await attachmentService.receiveChunk(hashHex, chunkIndex, data, totalChunks ?? 0)
   }
@@ -1680,6 +1902,14 @@ export const useNetworkStore = defineStore('network', () => {
     })
   }
 
+  /** Text shown to a joiner whose open-mode join was refused by `admitMember`. */
+  const JOIN_DENY_TEXT: Record<string, string> = {
+    not_found:    'Server not found',
+    missing_keys: 'Join request is missing identity keys',
+    banned:       'You are banned from this server',
+    key_conflict: 'Your identity keys do not match the keys known for your user ID',
+  }
+
   /** Received by the server owner — validate token, send back full manifest (or queue if closed). */
   async function handleServerJoinRequest(
     fromUserId: string,
@@ -1739,18 +1969,20 @@ export const useNetworkStore = defineStore('network', () => {
       return
     }
 
-    // Open mode — upsert the joiner and send manifest immediately
-    if (joinerPublicSignKey && joinerPublicDHKey) {
-      await serversStore.upsertMember({
-        userId:        fromUserId,
-        serverId,
-        displayName:   joinerDisplayName,
-        publicSignKey: joinerPublicSignKey,
-        publicDHKey:   joinerPublicDHKey,
-        roles:         ['member'],
-        joinedAt:      new Date().toISOString(),
-        onlineStatus:  'online',
-      })
+    // Open mode — admit the joiner and send the manifest immediately. admitMember
+    // refuses missing keys, banned users and a key change for a known user ID,
+    // and signs the admission the joiner's member_join must carry (spec 11 §4.1).
+    const admit = await serversStore.admitMember({
+      userId:        fromUserId,
+      serverId,
+      displayName:   joinerDisplayName,
+      publicSignKey: joinerPublicSignKey,
+      publicDHKey:   joinerPublicDHKey,
+    })
+    if (!admit.ok) {
+      logger.warn('network', 'join denied:', admit.reason, 'from:', fromUserId)
+      sendToPeer(fromUserId, { type: 'server_join_denied', reason: admit.reason, error: JOIN_DENY_TEXT[admit.reason] })
+      return
     }
 
     const manifest: ServerManifest = {
@@ -1763,6 +1995,7 @@ export const useNetworkStore = defineStore('network', () => {
         publicSignKey: identityStore.publicSignKey ?? '',
         publicDHKey:   identityStore.publicDHKey   ?? '',
       },
+      admission: admit.admission,
     }
 
     sendToPeer(fromUserId, { type: 'server_manifest', manifest })

@@ -5,7 +5,7 @@ import { v7 as uuidv7 } from 'uuid'
 import type { Message, Mutation, Attachment, ReactionSummary } from '@/types/core'
 import { cryptoService } from '@/services/cryptoService'
 import { fitPreviewsToBudget, sanitizeAttachments } from '@/services/attachmentService'
-import { buildChatEnvelopes, readChatAttachments } from '@/services/chatWire'
+import { buildChatEnvelopes, buildEditEnvelopes, openEditEnvelope, readChatAttachments } from '@/services/chatWire'
 import type { ChatWireMessage, EnvelopeTarget } from '@/services/chatWire'
 import { generateHLC, advanceHLC } from '@/utils/hlc'
 import { signMutation, serializeMutation, mutationToRow, defaultDeps as mutationAuthDeps } from '@/services/mutationAuth'
@@ -187,34 +187,8 @@ export const useMessagesStore = defineStore('messages', () => {
 
     // 3. Encrypt for each server member (identity key + all attested devices) and broadcast
     try {
-      const { useServersStore } = await import('./serversStore')
-      const { useDevicesStore } = await import('./devicesStore')
-      const serversStore = useServersStore()
-      const devicesStore = useDevicesStore()
-      const memberMap = serversStore.members[serverId] ?? {}
-      const myUserId  = identityStore.userId!
-
-      const targets: EnvelopeTarget[] = []
-      for (const member of Object.values(memberMap)) {
-        // Encrypt to identity key
-        if (member.publicDHKey) {
-          targets.push({ recipientId: member.userId, dhKey: member.publicDHKey })
-        }
-        // Encrypt to each attested device key
-        for (const device of devicesStore.getActiveDevices(member.userId)) {
-          if (device.publicDHKey && device.publicDHKey !== member.publicDHKey) {
-            targets.push({ recipientId: member.userId, dhKey: device.publicDHKey })
-          }
-        }
-      }
-      // Also encrypt for self so own device can verify its own history
-      if (!memberMap[myUserId] && identityStore.publicDHKey) {
-        targets.push({ recipientId: myUserId, dhKey: identityStore.publicDHKey })
-      }
-      // Encrypt for own device DH key if available
-      if (devicesStore.deviceDHKey && devicesStore.deviceDHKey !== identityStore.publicDHKey) {
-        targets.push({ recipientId: myUserId, dhKey: devicesStore.deviceDHKey })
-      }
+      const myUserId = identityStore.userId!
+      const targets  = await envelopeTargets(serverId, myUserId)
 
       // Attachment metadata travels encrypted, never in plaintext (spec 08 §4.1).
       const { envelopes, attachmentsCipher } =
@@ -251,6 +225,72 @@ export const useMessagesStore = defineStore('messages', () => {
     return msg
   }
 
+  /**
+   * Every key a server message is encrypted to: each member's identity key and
+   * attested device keys, plus our own identity and device keys.
+   */
+  async function envelopeTargets(serverId: string, myUserId: string): Promise<EnvelopeTarget[]> {
+    const { useIdentityStore } = await import('./identityStore')
+    const { useServersStore } = await import('./serversStore')
+    const { useDevicesStore } = await import('./devicesStore')
+    const identityStore = useIdentityStore()
+    const devicesStore  = useDevicesStore()
+    const serversStore  = useServersStore()
+    // Members are loaded per server on demand; load them for a server not opened yet.
+    if (!serversStore.members[serverId]) await serversStore.fetchMembers(serverId)
+    const memberMap = serversStore.members[serverId] ?? {}
+
+    const targets: EnvelopeTarget[] = []
+    for (const member of Object.values(memberMap)) {
+      // Encrypt to identity key
+      if (member.publicDHKey) {
+        targets.push({ recipientId: member.userId, dhKey: member.publicDHKey })
+      }
+      // Encrypt to each attested device key
+      for (const device of devicesStore.getActiveDevices(member.userId)) {
+        if (device.publicDHKey && device.publicDHKey !== member.publicDHKey) {
+          targets.push({ recipientId: member.userId, dhKey: device.publicDHKey })
+        }
+      }
+    }
+    // Also encrypt for self so own device can verify its own history
+    if (!memberMap[myUserId] && identityStore.publicDHKey) {
+      targets.push({ recipientId: myUserId, dhKey: identityStore.publicDHKey })
+    }
+    // Encrypt for own device DH key if available
+    if (devicesStore.deviceDHKey && devicesStore.deviceDHKey !== identityStore.publicDHKey) {
+      targets.push({ recipientId: myUserId, dhKey: devicesStore.deviceDHKey })
+    }
+    return targets
+  }
+
+  /**
+   * The author's public keys for verifying and opening an envelope: the member
+   * record's identity keys, else the first attested device. `isMember` is false
+   * when the author is not a member of the server.
+   */
+  async function senderKeys(serverId: string, authorId: string): Promise<{ isMember: boolean; dh?: string; sign?: string }> {
+    const { useServersStore } = await import('./serversStore')
+    const serversStore = useServersStore()
+    // Members are loaded per server on demand; load them for a server not opened yet.
+    if (!serversStore.members[serverId]) {
+      await serversStore.fetchMembers(serverId)
+    }
+    const member = serversStore.members[serverId]?.[authorId]
+    if (!member) return { isMember: false }
+    if (member.publicDHKey && member.publicSignKey) {
+      return { isMember: true, dh: member.publicDHKey, sign: member.publicSignKey }
+    }
+    // Device keys may have arrived via device_attest before sync delivers
+    // member_join with identity keys — try those as a fallback.
+    const { useDevicesStore } = await import('./devicesStore')
+    const devices = useDevicesStore().getActiveDevices(authorId)
+    if (devices.length > 0) {
+      return { isMember: true, dh: devices[0].publicDHKey, sign: devices[0].publicSignKey }
+    }
+    return { isMember: true }
+  }
+
   // ── Receive (encrypted from network) ──────────────────────────────────────
 
   async function receiveEncryptedMessage(rawMsg: unknown, _retryCount = 0) {
@@ -278,14 +318,8 @@ export const useMessagesStore = defineStore('messages', () => {
 
     // Look up sender's public keys (identity keys from member record,
     // falling back to device keys if member record not yet populated)
-    const { useServersStore } = await import('./serversStore')
-    const serversStore = useServersStore()
-    // Members are loaded per server on demand; load them for a server not opened yet.
-    if (!serversStore.members[wire.serverId]) {
-      await serversStore.fetchMembers(wire.serverId)
-    }
-    const member = serversStore.members[wire.serverId]?.[wire.authorId]
-    if (!member) {
+    const keys = await senderKeys(wire.serverId, wire.authorId)
+    if (!keys.isMember) {
       // Only members may post to a server. The member_join may still be in
       // flight via sync, so wait with the same backoff as for missing keys.
       if (_retryCount < 5) {
@@ -296,18 +330,8 @@ export const useMessagesStore = defineStore('messages', () => {
       }
       return
     }
-    let senderDHKey   = member.publicDHKey
-    let senderSignKey = member.publicSignKey
-    if (!senderDHKey || !senderSignKey) {
-      // Device keys may have arrived via device_attest before sync delivers
-      // member_join with identity keys — try those as a fallback.
-      const { useDevicesStore } = await import('./devicesStore')
-      const devices = useDevicesStore().getActiveDevices(wire.authorId)
-      if (devices.length > 0) {
-        senderDHKey   = devices[0].publicDHKey
-        senderSignKey = devices[0].publicSignKey
-      }
-    }
+    const senderDHKey   = keys.dh
+    const senderSignKey = keys.sign
     if (!senderDHKey || !senderSignKey) {
       // Keys not yet available from any source — retry with backoff (max 5 attempts).
       if (_retryCount < 5) {
@@ -496,8 +520,31 @@ export const useMessagesStore = defineStore('messages', () => {
 
     await applyMutation(mutation)
 
+    // The new text and the signature over it travel only inside per-recipient
+    // envelopes, like message content (spec 08 §4.2).
+    const targets = await envelopeTargets(serverId, myId)
+    if (targets.length === 0) return
+    const envelopes = buildEditEnvelopes(cryptoService, { newContent, sig: mutation.sig! }, myId, targets)
+    const { newContent: _text, sig: _sig, ...publicPart } = serializeMutation(mutation)
     const { useNetworkStore } = await import('./networkStore')
-    await useNetworkStore().broadcastToServer(serverId, { type: 'mutation', serverId, mutation: serializeMutation(mutation) })
+    await useNetworkStore().broadcastToServer(serverId, { type: 'mutation', serverId, mutation: publicPart, envelopes })
+  }
+
+  /**
+   * Restore the encrypted part of a live `edit` mutation: open our envelope with
+   * the author's keys and put `newContent` and `sig` back on the mutation.
+   * Plaintext `newContent`/`sig` on the wire are ignored. Returns null when the
+   * author is unknown or not a member, or no envelope for us opens.
+   */
+  async function openEditMutation(serverId: unknown, raw: Record<string, unknown>, envelopes: unknown): Promise<Record<string, unknown> | null> {
+    const myUserId = _myUserId.value
+    if (!myUserId || typeof serverId !== 'string' || !serverId) return null
+    if (typeof raw.authorId !== 'string' || !raw.authorId) return null
+    const keys = await senderKeys(serverId, raw.authorId)
+    if (!keys.dh || !keys.sign) return null
+    const secret = openEditEnvelope(cryptoService, envelopes, myUserId, keys.dh, keys.sign)
+    if (!secret) return null
+    return { ...raw, newContent: secret.newContent, sig: secret.sig }
   }
 
   async function sendDeleteMutation(messageId: string, channelId: string, serverId: string) {
@@ -550,6 +597,7 @@ export const useMessagesStore = defineStore('messages', () => {
     addReaction,
     removeReaction,
     sendEditMutation,
+    openEditMutation,
     sendDeleteMutation,
     markChannelRead,
   }

@@ -1,6 +1,7 @@
 use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
+use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::{mpsc, Mutex};
 use tokio::time::Duration;
 
@@ -168,6 +169,14 @@ impl<T: 'static + RtxTimerObserver + Send> RtxTimer<T> {
                         let failure = {
                             if let Some(observer) = timeout_observer.upgrade(){
                                 let mut observer = observer.lock().await;
+                                // HexField patch: stop() (often followed by a
+                                // new start()) may have run while this task
+                                // waited for the observer lock. The timeout
+                                // is stale then: do not retransmit, and do not
+                                // clear the new timer's `close_tx` below.
+                                if matches!(close_rx.try_recv(), Err(TryRecvError::Disconnected)) {
+                                    break;
+                                }
                                 if max_retrans == 0 || n_rtos <= max_retrans {
                                     observer.on_retransmission_timeout(id, n_rtos).await;
                                     false

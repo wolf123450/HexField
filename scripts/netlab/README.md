@@ -23,23 +23,40 @@ machine with root, including WSL2.
 
 - **`hexfield-netprobe`** (`src-tauri/src/bin/netprobe.rs`, built with
   `--features netprobe`): a headless command-line driver for the app's real
-  `lan.rs` signaling and `webrtc_manager.rs` WebRTC code. The networking layer
-  sends its events through `EventSink` (`src-tauri/src/event_sink.rs`) instead of
-  the Tauri `AppHandle`. The joiner prints one JSON line with the stage it
+  `lan.rs` signaling, `rendezvous.rs` WebSocket client and `webrtc_manager.rs`
+  WebRTC code. The networking layer sends its events through `EventSink`
+  (`src-tauri/src/event_sink.rs`) instead of the Tauri `AppHandle`. The joiner prints one JSON line with the stage it
   reached, time to connect, the selected ICE candidate types (host, srflx or
   relay) and data-channel echo round-trip times.
 - **`netlab.sh`**: builds five network namespaces (two peers, two NAT routers and
   a "public internet" namespace that runs coturn for STUN and TURN), sets the NAT
   type of each router, optionally adds a port forward and `tc netem` impairment,
   then runs a host probe and a joiner probe.
+- **`hexfield-server`** (`server/`): started on the "internet" for cases with
+  signal mode `rdv`. Both probes sign in to it with a fresh Ed25519 key; the
+  joiner dials the invite endpoint first and falls back to the server after
+  5 s, like `JoinView`.
+
+Signal modes (10th case column, default `lan`):
+
+| mode | joiner reaches the host through | plan step |
+|---|---|---|
+| `lan` | a direct dial to the invite endpoint | — |
+| `rdv` | the direct dial, then `hexfield-server` | 1 |
+| `manual` | offer/answer files in `$OUT/<case>.codes/` (no server) | 1b |
+
+The `manual` files hold the raw non-trickle SDP (`{"v":1,"from","sdp"}`). The
+app wraps the same SDP in a signed, compressed code (`directConnectService.ts`).
 
 ## Run locally (Linux or WSL2)
 
 ```bash
-sudo apt-get install -y coturn iproute2 iptables jq
+sudo apt-get install -y coturn iproute2 iptables jq libsqlite3-dev
 (cd src-tauri && cargo build --features netprobe --bin hexfield-netprobe)
-sudo PROBE=$PWD/src-tauri/target/debug/hexfield-netprobe bash scripts/netlab/netlab.sh matrix
-# One case (name natA natB forward ice netem expect [type] [route|noroute]):
+(cd server && cargo build)   # for the `rdv` rows
+sudo PROBE=$PWD/src-tauri/target/debug/hexfield-netprobe SERVER=$PWD/server/target/debug/hexfield-server \
+  bash scripts/netlab/netlab.sh matrix
+# One case (name natA natB forward ice netem expect [type] [route|noroute] [lan|rdv|manual] [event]):
 sudo PROBE=… bash scripts/netlab/netlab.sh case mycase symmetric cone yes turn "delay 100ms loss 5%" pass
 # Debug one case: raw ICE outcome, every ICE check, packet capture, coturn detail
 sudo PROBE=… PCAP=1 COTURN_ARGS=--verbose PROBE_ARGS="--no-relay-retry --trace-deps" \
@@ -47,13 +64,34 @@ sudo PROBE=… PCAP=1 COTURN_ARGS=--verbose PROBE_ARGS="--no-relay-retry --trace
 ```
 
 Results are written to `/tmp/netlab/results.tsv`, with per-case logs next to it
-(`<case>.host.err`, `<case>.joiner.err`, `<case>.coturn.log`, and `<case>.pcap`
-with `PCAP=1`). Set `OUT=` to change the directory.
+(`<case>.host.err`, `<case>.joiner.err`, `<case>.coturn.log`, `<case>.server.log`
+for `rdv` rows, and `<case>.pcap` with `PCAP=1`). Set `OUT=` to change the directory.
 
 Only one lab run can use the namespaces at a time. Wrap runs in
 `flock /tmp/netlab.lock …` when several people or agents share a machine. If
 a run is killed mid-case, its `turnserver` can keep the lock's file
 descriptor open, and the next `flock` waits until that `turnserver` is killed.
+
+### Private instance (runs in parallel with the shared lab)
+
+`unshare` gives a run its own network, mount and PID namespaces, so it has its
+own `/run/netns`, `/tmp` (and lock) and process list. Kill the `unshare`
+child to stop a run; its namespaces go away with it. One catch: `down` in
+the shared lab runs `pkill -f "turnserver.*netlab"`, and the host PID
+namespace sees the private `turnserver` too. Use a copy of the script with
+another coturn realm, so that pattern does not match:
+
+```bash
+sed -e 's/--realm=netlab/--realm=hfisolab/' -e 's/turnserver\.\*netlab/turnserver.*hfisolab/' \
+  scripts/netlab/netlab.sh > /root/lab.sh
+sudo unshare --net --mount --pid --fork --mount-proc bash -c '
+  mount --make-rprivate / && mkdir -p /run/netns && mount -t tmpfs tmpfs /run/netns &&
+  mount -t tmpfs tmpfs /tmp && ip link set lo up &&
+  PROBE=… OUT=/root/lab-out bash /root/lab.sh case mycase cone cone yes stun "delay 100ms" any direct'
+```
+
+Several private instances can run at once (each takes about one core). Give
+each its own `OUT`: every case writes `$OUT/coturn.log`.
 
 ### Clock-step recipe (libfaketime)
 
@@ -70,6 +108,21 @@ kill %1
 For a longer echo window (for example to see the watchdog reconnect), add
 `--ping-timeout-secs 150` to `PROBE_ARGS`; the result's `reconnects` counts
 reconnects during the echo stage.
+
+### Recovery rows (plan step 4)
+
+The optional eleventh column is an event: `flap`, `rebind` or `host-restart`
+(see the top of `netlab.sh`), with signal mode `lan` or `rdv` (`manual` cannot
+reconnect and is rejected). An event row runs the joiner with
+`--duration 60 --ping-interval-ms 1000` and injects the event 15 s after the
+joiner starts (`RECOVERY_SECS`, `EVENT_AT`). The row passes when echoes flow
+again at the end of the run (`recovered`). The result also reports
+`reconnects` (new data channels), `ice_restarts` (restart offers on the same
+PC), `reconnect_attempts`, `downtime_ms` and `max_gap_ms`.
+
+```bash
+sudo PROBE=… bash scripts/netlab/netlab.sh case rb symmetric cone yes turn - pass relay route lan rebind
+```
 
 ## Reading the matrix
 
@@ -113,9 +166,18 @@ the host's LAN address, just like an invite created behind an unmapped NAT.
     watchdog in `webrtc_manager.rs` (~80 s) stays as a safety net.
   - With a clock step injected (clock-step recipe above) the unpatched build stalls in
     10/10 runs and the patched build passes 10/10. At the matrix settings the
-    stall did not reproduce this batch (relay-loss 20/20 in both builds), so
-    the loss rows stay `any`; the remaining `cone-fwd-stun-lossy` failures
-    are connect-stage (`ice`/`sctp`). Numbers: plan step 6a.
+    stall did not reproduce (relay-loss 20/20 in both builds).
+  - A second webrtc-sctp bug (also patched): the delayed-ack timer could not
+    be restarted after it fired, so every second single message waited for a
+    T3-rtx timeout instead of a SACK (14 spurious timeouts in 30 pings at
+    400 ms RTT; 0 with the patch).
+  - `symA-symB-fwd-relay-loss` is `pass` (CI 20/20 since the first patch, lab
+    20/20). `cone-fwd-stun-lossy` stays `any` (about 18/20): its failures are
+    connect-stage. `ice`: webrtc-ice sends one STUN Binding request per server,
+    with no retransmit, so a lost one leaves a peer without a srflx candidate
+    (look for `could not get server reflexive address` in `<case>.*.err`).
+    `sctp` (rarer): a lost DTLS final flight, fixed in webrtc 0.17.4.
+    Numbers: plan step 6a.
 
 - Joins with no port forward fail at the signaling stage, before WebRTC starts.
 - Symmetric NAT on either side fails with STUN only, as expected.
@@ -123,6 +185,11 @@ the host's LAN address, just like an invite created behind an unmapped NAT.
   connect in about 2.1 s without the relay-only retry. An earlier failure here
   was a lab fault, not a webrtc-rs bug (see the default-route gotcha above and
   plan step 3b).
+- Recovery after network changes (plan step 4, event rows): a 5 s link flap
+  ends the SCTP association, and the probe reconnects in ~7 s; a NAT rebind
+  behind a mixed TURN connection is fixed by one ICE restart on the same PC
+  (9–15 s); a relay-only connection only notices after 25 s and reconnects;
+  a host restart reconnects in ~5 s. 5/5 runs each.
 - If the TURN server stops relaying after a failed send (row
   `symA-symB-fwd-turn-noroute`), the offerer retries with relay-only ICE after
   15 s (`RELAY_RETRY_AFTER` in `webrtc_manager.rs`) and connects at about 17 s

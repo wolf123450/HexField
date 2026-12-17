@@ -36,7 +36,7 @@ src/                          # Vue frontend
     settingsStore.ts           # User preferences persistence
   services/
     cryptoService.ts           # libsodium WASM — ALL crypto ops; private keys held here only
-    mutationAuth.ts            # signMutation / authorizeMutation — mutation signing + receive checks (spec 08 §5)
+    mutationAuth.ts            # signMutation / authorizeMutation / join admissions — signing + receive checks (spec 08 §5, spec 11)
   components/
     layout/                    # 4-column grid: ServerRail, ChannelSidebar, MainPane, MemberList
     chat/                      # MessageHistory, MessageBubble, MessageInput, TypingIndicator
@@ -50,6 +50,7 @@ src-tauri/                    # Rust backend
     lib.rs                     # AppState, plugin init, invoke_handler registration
     main.rs                    # Entry point
     event_sink.rs              # EventSink: webrtc_manager/lan emit via AppHandle or a headless channel
+    rendezvous.rs              # Rendezvous WS actor (primary + join-time extra connections), probe auth
     bin/netprobe.rs            # hexfield-netprobe (--features netprobe): headless LAN/WebRTC probe
     db/
       mod.rs                   # open() — creates/opens SQLite file
@@ -434,7 +435,8 @@ Issues that have already been encountered and fixed. **Do not re-introduce these
 | `handle_offer` in `webrtc_manager.rs` always created a new `RTCPeerConnection`, even for SDP renegotiation (e.g. adding audio/video tracks) | This destroyed the existing data channel when a peer joined a voice channel — `add_audio_track_to_all` triggers renegotiation, the remote side's `handle_offer` replaced the PC, breaking the connection. Fix: if the existing PC is `Connected` **and the offer has the same DTLS fingerprint as its remote description**, apply the offer to it (set_remote_description + create_answer). A different fingerprint means the remote built a new PC (webview reload, app restart, stall-recovery or relay-only re-offer) and needs a new PC here too — applying it to the old PC left both sides stuck (`is_new_remote_session`). |
 | Editing some files turns the whole file into a diff (3,000+ changed lines for a small edit) | There is no `.gitattributes`, `core.autocrlf=true`, and blobs are mixed: most are LF, a few are CRLF. On disk both check out as CRLF. The staging rule depends on the **blob**: count CR bytes in `git cat-file -p HEAD:<file>` with Python (`subprocess.run(...).stdout.count(b'\r')`) — shell `grep -c $'\r'` was unreliable in this environment (it mislabelled LF blobs as CRLF). LF blob (count 0) → plain `git add`. CRLF blob → `git -c core.autocrlf=false add <file>`. A plain `git add` skips re-hashing a file whose stat is unchanged, so to turn a wrongly staged CRLF index entry back into LF use `git add --renormalize <file>`. Using the `autocrlf=false` add on an LF blob commits CRLF and makes the whole-file diff (three parallel agents hit this). Always check `git show --stat HEAD` after committing. Git Bash `sed -i` strips CRs; PowerShell `>`/`Set-Content` can mangle bytes, so use Python in binary mode for scripted edits |
 | `hexfield-server` failed to compile: `no function or associated item named new_from_slice found for Hmac` | hmac 0.13 moved `new_from_slice` to the `KeyInit` trait: `use hmac::{Hmac, KeyInit, Mac};`. The server is now built and tested in CI (`ci.yml` job `server`) so this can't rot silently again |
-| webrtc-rs 0.17 TURN client is **UDP-only** — `turn:…?transport=tcp` and `turns:` URLs are skipped with a `warn!("Unable to handle URL in gather_candidates_relay")` | TCP/TLS branches are commented-out TODOs in `webrtc-ice/src/agent/agent_gather.rs`. UDP-blocked networks need a non-TURN fallback (see `docs/network-compatibility-plan.md` step 5) |
+| webrtc-rs 0.17.1 TURN client is **UDP-only** — `turn:…?transport=tcp` and `turns:` URLs are skipped with a `warn!("Unable to handle URL in gather_candidates_relay")` | TCP/TLS branches are commented-out TODOs in 0.17.1 `webrtc-ice/src/agent/agent_gather.rs`. webrtc 0.17.4 adds TURN over TCP/TLS (#976), not adopted yet (bump needs the sctp patch re-vendored; `docs/TODO.md` step 6a). Until then UDP-blocked networks need a non-TURN fallback (`docs/network-compatibility-plan.md` step 5) |
+| Lab `cone-fwd-stun-lossy` fails at stage `ice` about 1 run in 10 | webrtc-ice sends one STUN Binding request per STUN server, with no retransmit; a lost one leaves that peer without a srflx candidate (`could not get server reflexive address … deadline has elapsed`). Not an SCTP problem (plan step 6a) |
 | NAT lab: `cone` NAT behaved like symmetric; coturn failed to relay between sides | Routers must drop unsolicited WAN INPUT (else conntrack clash forces port rewrite); lab "internet" must be one bridged subnet (coturn binds relay sockets to the relay IP's interface) and needs a default route (else coturn's failed send to a private host candidate stops the whole allocation relaying — this, not webrtc-rs, was the "mixed candidates fail across symmetric NAT" bug, plan step 3b). See `scripts/netlab/README.md` |
 | `cargo check` in a fresh target dir fails: `audiopus_sys` "Compatibility with CMake < 3.5 has been removed" | CMake 4 rejects the bundled opus `CMakeLists.txt`. Set `CMAKE_POLICY_VERSION_MINIMUM=3.5` in the environment before building |
 | `hexfield-server` used the raw Bearer / `/ws` `token` string as the user ID, and `/auth/verify` let any key overwrite a user's stored key | Fixed in step 1.0: routes take `middleware::AuthUser` (or `optional_user`) which verifies the HMAC session token from `session.rs`; `/auth/verify` rejects a different key for an existing user ID. Never read a user ID from a client-supplied field on the server |
@@ -443,7 +445,12 @@ Issues that have already been encountered and fixed. **Do not re-introduce these
 | Mutations were applied from any peer with `verified: true` and no signature or author check | Create every mutation with `signMutation({...})` and send it with `serializeMutation()` (carries `sig` and `emojiId`); persist with `mutationToRow()` (carries `sig`). Receivers run `authorizeMutation()` — a hand-built literal or a wire subset without `sig` is rejected by every peer |
 | `[patch.crates-io]` is silently ignored when the vendored version does not match what `Cargo.lock` resolves (cargo only warns "patch was not used") | After touching `src-tauri/patches/webrtc-sctp` or bumping `webrtc`, confirm with `cargo tree -i webrtc-sctp` that the path copy is used. Run the vendored crate's own tests from its directory with a separate `CARGO_TARGET_DIR`; its 2 `fuzz_artifact_test` failures are upstream (the crates.io package lacks `fuzz/artifacts`) |
 | NAT lab `flock /tmp/netlab.lock` hangs after a case was killed mid-run | The killed case's `turnserver` inherits the lock fd. Kill the leftover `turnserver` before the next run |
+| Members could sign any server/role/channel mutation, and any self-signed `member_join` was accepted | `authorizeMutation` checks spec 11 permissions (`src/utils/permissions.ts`) and needs a join admission (spec 11 §4.1). Admit joiners only via `serversStore.admitMember` (never a raw `upsertMember` with peer-sent keys); a new server-level mutation type must be added to `SUPPORTED_TYPES` and the spec 11 §3.1 table, and its content must let it be attributed to one server (`serverId`) |
+| Live `edit` mutations sent with plaintext `newContent` | Send edits only through `messagesStore.sendEditMutation`: the wire mutation has no `newContent`/`sig`, they travel in `envelopes` (spec 08 §4.2). The receiver restores them with `openEditMutation` before `authorizeMutation`. A plaintext edit is rejected |
+| Attachment hashes from peers used as file paths without checks | Peer hashes must be bare 64-char lowercase hex (`attachmentHashHex` in networkStore, `is_valid_content_hash` in Rust). Serve only to peers who pass `peerMayFetchAttachment` (shared server where the file is in use, spec 12) |
+| Vitest: two concurrent first-time dynamic `import()`s of a `vi.mock`ed store can skip the mock (one call got the real Pinia store, another never resolved its send) | In tests, `await` a flush between two calls that each dynamically import the same store for the first time |
 | `handleMutationMessage` in networkStore.ts did not handle `channel_create/update/delete` mutations | Real-time channel mutations (e.g. creating a voice channel) only synced via negentropy, not the real-time broadcast path. Fix: added channel mutation routing in `handleMutationMessage` to call `channelsStore.applyChannelMutation(mutation)`. |
+| `webrtc_manager` tests that open a real DTLS connection panic: "Could not automatically determine the process-level CryptoProvider" | Tests don't run `lib.rs` `run()`, so nothing installed the rustls provider. `test_manager()` calls `rustls::crypto::ring::default_provider().install_default()` (result ignored, it is idempotent); any new test helper that builds PeerConnections must too |
 
 ---
 
@@ -476,7 +483,7 @@ Check [`docs/TODO.md`](docs/TODO.md) for detailed task-level progress.
 | 4 — Reactions & Emoji | Complete |
 | 4b — Device Linking | Complete |
 | 5 — Voice & Screen Share | Complete |
-| 5b — P2P File Attachments | Pending |
-| 5c — NAT Relay | Pending |
+| 5b — P2P File Attachments | Complete (follow-ups in TODO) |
+| 5c — NAT Relay | In progress (network-compatibility plan) |
 | 6 — Polish & Hardening | Pending |
 | Stretch — Matrix Compatibility | Pending |

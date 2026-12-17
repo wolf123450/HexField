@@ -242,6 +242,11 @@ export async function downloadAttachment(attachment: Attachment): Promise<void> 
   })
 }
 
+/** True while a download of `hashHex` (bare hex) is registered. */
+export function isDownloading(hashHex: string): boolean {
+  return activeDownloads.has(hashHex)
+}
+
 /** Progress (0–1) of an active download, or null if none is registered. */
 export function downloadProgress(contentHash: string): number | null {
   const state = activeDownloads.get(contentHash.replace('blake3:', ''))

@@ -478,6 +478,106 @@ describe('messagesStore.sendEditMutation', () => {
       mutation: expect.objectContaining({ type: 'edit', new_content: 'db edit' }),
     }))
   })
+
+  it('sends the new text and signature only inside per-member envelopes', async () => {
+    const { invoke } = await import('@tauri-apps/api/core')
+    vi.mocked(invoke).mockResolvedValue(undefined)
+    const { cryptoService } = await import('@/services/cryptoService')
+    serversMock.members['srv-1'] = {
+      'user-alice': { userId: 'user-alice', publicDHKey: 'pub-dh-alice' },
+      'user-bob':   { userId: 'user-bob',   publicDHKey: 'pub-dh-bob' },
+    }
+
+    const { useMessagesStore } = await import('@/stores/messagesStore')
+    const store = useMessagesStore()
+    store.messages['ch-1'] = [makeMessage({ id: 'msg-1' })]
+    store.mutations['ch-1'] = []
+    await store.sendEditMutation('msg-1', 'ch-1', 'srv-1', 'secret edit')
+
+    const [serverId, wire] = networkMock.broadcastToServer.mock.calls[0] as [string, Record<string, unknown>]
+    expect(serverId).toBe('srv-1')
+    const mutation = wire.mutation as Record<string, unknown>
+    expect(mutation.type).toBe('edit')
+    expect(mutation).not.toHaveProperty('newContent')
+    expect(mutation).not.toHaveProperty('sig')
+    expect(JSON.stringify(wire)).not.toContain('secret edit')
+    expect(wire.envelopes).toHaveLength(2)
+
+    const encrypted = vi.mocked(cryptoService.encryptMessage).mock.calls
+    expect(encrypted.map(c => c[2]).sort()).toEqual(['user-alice', 'user-bob'])
+    for (const call of encrypted) {
+      expect(JSON.parse(call[0])).toEqual({ newContent: 'secret edit', sig: 'test-sig' })
+    }
+  })
+})
+
+// ── openEditMutation (receive side of encrypted edits) ───────────────────────
+
+describe('messagesStore.openEditMutation', () => {
+  const raw = {
+    id: 'mut-e', type: 'edit', targetId: 'msg-1', channelId: 'ch-1', authorId: 'user-bob',
+    logicalTs: '1-000000', createdAt: '2026-01-01T00:00:00Z',
+  }
+  const envelopes = [{ version: 1, senderId: 'user-bob', recipientId: 'user-alice', ciphertext: 'c', nonce: 'n', senderSignature: 's' }]
+
+  beforeEach(async () => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    serversMock.members['srv-1'] = {
+      'user-bob': { userId: 'user-bob', publicDHKey: 'pub-dh-bob', publicSignKey: 'pub-sign-bob' },
+    }
+    const { cryptoService } = await import('@/services/cryptoService')
+    vi.mocked(cryptoService.decryptMessage).mockReturnValue(JSON.stringify({ newContent: 'hidden', sig: 'sig-bob' }))
+  })
+
+  async function store() {
+    const { useMessagesStore } = await import('@/stores/messagesStore')
+    const s = useMessagesStore()
+    s.setMyUserId('user-alice')
+    return s
+  }
+
+  it('restores newContent and sig from our envelope, verified with the author keys', async () => {
+    const { cryptoService } = await import('@/services/cryptoService')
+    const opened = await (await store()).openEditMutation('srv-1', raw, envelopes)
+    expect(opened).toEqual({ ...raw, newContent: 'hidden', sig: 'sig-bob' })
+    expect(cryptoService.decryptMessage).toHaveBeenCalledWith(envelopes[0], 'pub-dh-bob', 'pub-sign-bob')
+  })
+
+  it('ignores plaintext newContent/sig on the wire', async () => {
+    const opened = await (await store()).openEditMutation('srv-1', { ...raw, newContent: 'forged', sig: 'forged' }, envelopes)
+    expect(opened?.newContent).toBe('hidden')
+    expect(opened?.sig).toBe('sig-bob')
+  })
+
+  it('rejects an edit without envelopes (plaintext-only wire)', async () => {
+    expect(await (await store()).openEditMutation('srv-1', { ...raw, newContent: 'plain', sig: 'x' }, undefined)).toBeNull()
+  })
+
+  it('rejects when there is no envelope for us', async () => {
+    const other = [{ ...envelopes[0], recipientId: 'user-carol' }]
+    expect(await (await store()).openEditMutation('srv-1', raw, other)).toBeNull()
+  })
+
+  it('rejects when the envelope fails verification', async () => {
+    const { cryptoService } = await import('@/services/cryptoService')
+    vi.mocked(cryptoService.decryptMessage).mockReturnValue(null)
+    expect(await (await store()).openEditMutation('srv-1', raw, envelopes)).toBeNull()
+  })
+
+  it('rejects an author who is not a member of the server', async () => {
+    expect(await (await store()).openEditMutation('srv-1', { ...raw, authorId: 'user-mallory' }, envelopes)).toBeNull()
+  })
+
+  it('rejects a malformed payload or a missing serverId', async () => {
+    const { cryptoService } = await import('@/services/cryptoService')
+    const s = await store()
+    expect(await s.openEditMutation(undefined, raw, envelopes)).toBeNull()
+    vi.mocked(cryptoService.decryptMessage).mockReturnValue('not json')
+    expect(await s.openEditMutation('srv-1', raw, envelopes)).toBeNull()
+    vi.mocked(cryptoService.decryptMessage).mockReturnValue(JSON.stringify({ newContent: 5 }))
+    expect(await s.openEditMutation('srv-1', raw, envelopes)).toBeNull()
+  })
 })
 
 // ── sendDeleteMutation ────────────────────────────────────────────────────────

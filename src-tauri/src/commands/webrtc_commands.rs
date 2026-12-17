@@ -113,9 +113,13 @@ pub async fn webrtc_handle_offer(
 pub async fn webrtc_handle_answer(
     from: String,
     sdp: String,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    state.webrtc_manager.handle_answer(&from, sdp).await
+    state
+        .webrtc_manager
+        .handle_answer(&from, sdp, &state.media_manager, &crate::event_sink::from_app(&app))
+        .await
 }
 
 /// Add a remote ICE candidate for peer `from`.
