@@ -2,9 +2,11 @@ import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { v7 as uuidv7 } from 'uuid'
-import type { Server, ServerMember, Mutation, ServerManifest, JoinRequest, JoinCapsule, PeerEndpoint } from '@/types/core'
+import type { Server, ServerMember, Mutation, ServerManifest, JoinRequest, JoinCapsule, PeerEndpoint, MemberAdmission } from '@/types/core'
 import { generateHLC } from '@/utils/hlc'
-import { signMutation, serializeMutation, mutationToRow } from '@/services/mutationAuth'
+import {
+  signMutation, serializeMutation, mutationToRow, signAdmission, parseAdmission, verifyAdmissionSignature, defaultDeps,
+} from '@/services/mutationAuth'
 
 export interface InviteCode {
   code: string
@@ -24,6 +26,13 @@ export interface BanRecord {
   bannedAt:  string
   expiresAt: string | null
 }
+
+/** Why a join could not be admitted (sent to the joiner as `server_join_denied.reason`). */
+export type AdmitDenyReason = 'not_found' | 'missing_keys' | 'banned' | 'key_conflict'
+
+export type AdmitResult =
+  | { ok: true;  admission: MemberAdmission }
+  | { ok: false; reason: AdmitDenyReason }
 
 export const useServersStore = defineStore('servers', () => {
   const servers         = ref<Record<string, Server>>({})
@@ -543,7 +552,8 @@ export const useServersStore = defineStore('servers', () => {
       targetId,
       channelId:  '',
       authorId:   myId,
-      newContent: JSON.stringify({ reason }),
+      // serverId attributes the mutation to its server (spec 11 permission check)
+      newContent: JSON.stringify({ serverId, reason }),
       logicalTs:  new Date().toISOString(),
       createdAt:  new Date().toISOString(),
     })
@@ -564,7 +574,7 @@ export const useServersStore = defineStore('servers', () => {
       targetId,
       channelId:  '',
       authorId:   myId,
-      newContent: JSON.stringify({}),
+      newContent: JSON.stringify({ serverId }),
       logicalTs:  new Date().toISOString(),
       createdAt:  new Date().toISOString(),
     })
@@ -708,20 +718,19 @@ export const useServersStore = defineStore('servers', () => {
     const req = list.find(r => r.id === requestId)
     if (!req) return
 
-    // Upsert the new member so they appear in the member list
-    await upsertMember({
-      userId:        req.userId,
-      serverId,
-      displayName:   req.displayName,
-      publicSignKey: req.publicSignKey,
-      publicDHKey:   req.publicDHKey,
-      roles:         ['member'],
-      joinedAt:      new Date().toISOString(),
-      onlineStatus:  'online',
-    })
+    const { useNetworkStore }  = await import('./networkStore')
+
+    // Upsert the new member (key-conflict and ban checked) and sign its admission
+    const admit = await admitMember(req)
+    if (!admit.ok) {
+      useNetworkStore().sendToPeer(req.userId, { type: 'server_join_denied', reason: admit.reason })
+      await updateJoinRequestStatus(requestId, serverId, 'denied')
+      const { useUIStore } = await import('./uiStore')
+      useUIStore().showNotification(`Join request from ${req.displayName} refused: ${admit.reason}`, 'warning')
+      return
+    }
 
     // Send the manifest to the joining peer via WebRTC data channel
-    const { useNetworkStore }  = await import('./networkStore')
     const { useChannelsStore } = await import('./channelsStore')
     const { useIdentityStore } = await import('./identityStore')
     const channelsStore = useChannelsStore()
@@ -738,6 +747,7 @@ export const useServersStore = defineStore('servers', () => {
           publicSignKey: identityStore.publicSignKey ?? '',
           publicDHKey:   identityStore.publicDHKey   ?? '',
         },
+        admission: admit.admission,
       }
       useNetworkStore().sendToPeer(req.userId, { type: 'server_manifest', manifest })
     }
@@ -804,17 +814,9 @@ export const useServersStore = defineStore('servers', () => {
     const channelsStore = useChannelsStore()
     const networkStore  = useNetworkStore()
 
-    // Upsert the joining member
-    await upsertMember({
-      userId:        capsule.userId,
-      serverId:      capsule.serverId,
-      displayName:   capsule.displayName,
-      publicSignKey: capsule.publicSignKey,
-      publicDHKey:   capsule.publicDHKey,
-      roles:         ['member'],
-      joinedAt:      new Date().toISOString(),
-      onlineStatus:  'online',
-    })
+    // Upsert the joining member (key-conflict and ban checked) and sign its admission
+    const admit = await admitMember(capsule)
+    if (!admit.ok) throw new Error(`Cannot admit ${capsule.displayName}: ${admit.reason}`)
 
     // Connect to the joiner's LAN endpoints and send the manifest
     for (const ep of capsule.endpoints) {
@@ -838,6 +840,7 @@ export const useServersStore = defineStore('servers', () => {
           publicSignKey: identityStore.publicSignKey ?? '',
           publicDHKey:   identityStore.publicDHKey   ?? '',
         },
+        admission: admit.admission,
       }
       networkStore.sendToPeer(capsule.userId, { type: 'server_manifest', manifest })
     }
@@ -857,6 +860,29 @@ export const useServersStore = defineStore('servers', () => {
     const channelsStore = useChannelsStore()
 
     const server = manifest.server
+    const uid = identityStore.userId
+    const host = manifest.owner
+
+    // The host (manifest.owner) is whoever answered the join request. It may not
+    // replace keys we already know for its user ID, and unless we own the server
+    // it must have signed an admission for us: peers reject a member_join without one.
+    if (host?.userId) {
+      const knownHostKeys = await defaultDeps.knownSignKeys(host.userId)
+      if (knownHostKeys.length > 0 && !knownHostKeys.includes(host.publicSignKey)) {
+        throw new Error('The host\'s identity key does not match the key already known for it')
+      }
+    }
+    let admission: MemberAdmission | undefined
+    if (uid && uid !== server.ownerId) {
+      const a = parseAdmission(manifest.admission)
+      const valid = a !== null && !!host?.userId &&
+        a.serverId === server.id && a.userId === uid && a.admittedBy === host.userId &&
+        a.publicSignKey === (identityStore.publicSignKey ?? '') &&
+        a.publicDHKey === (identityStore.publicDHKey ?? '') &&
+        verifyAdmissionSignature(a, host.publicSignKey)
+      if (!valid) throw new Error('The host did not send a valid join admission')
+      admission = a ?? undefined
+    }
 
     // Persist server (INSERT OR REPLACE is idempotent)
     await invoke('db_save_server', {
@@ -892,14 +918,16 @@ export const useServersStore = defineStore('servers', () => {
     }
     await channelsStore.loadChannels(server.id)
 
-    // Persist owner as admin member
+    // Persist the host as a member. Only the server owner gets elevated roles;
+    // a regular member who answered the invite is just a member.
     if (manifest.owner?.userId) {
+      const hostRoles = manifest.owner.userId === server.ownerId ? ['owner', 'admin'] : ['member']
       await invoke('db_upsert_member', {
         member: {
           user_id:         manifest.owner.userId,
           server_id:       server.id,
           display_name:    manifest.owner.displayName,
-          roles:           JSON.stringify(['admin']),
+          roles:           JSON.stringify(hostRoles),
           joined_at:       server.createdAt,
           public_sign_key: manifest.owner.publicSignKey,
           public_dh_key:   manifest.owner.publicDHKey,
@@ -911,7 +939,6 @@ export const useServersStore = defineStore('servers', () => {
     }
 
     // Persist self as member (unless we are the owner)
-    const uid = identityStore.userId
     if (uid && uid !== manifest.owner?.userId) {
       const selfMember: ServerMember = {
         userId:        uid,
@@ -945,11 +972,65 @@ export const useServersStore = defineStore('servers', () => {
         publicDHKey: selfMember.publicDHKey,
         roles: selfMember.roles,
         joinedAt: selfMember.joinedAt,
+        ...(admission ? { admission } : {}),
       })
     }
 
     await fetchMembers(server.id)
     return server
+  }
+
+  /**
+   * Admit a joiner to a server we host the join for (open-mode join request,
+   * approved request, approved capsule). Refuses a user ID claimed with keys
+   * other than the ones already known for it (sign key from any record, DH key
+   * from any in-memory record), our own user ID, and banned users. Keeps the
+   * roles and join time of an existing member. Returns the admission the joiner
+   * must put in its `member_join` (spec 11 §4.1).
+   */
+  async function admitMember(req: {
+    userId: string
+    serverId: string
+    displayName: string
+    publicSignKey: string
+    publicDHKey: string
+  }): Promise<AdmitResult> {
+    if (!servers.value[req.serverId]) return { ok: false, reason: 'not_found' }
+    if (!req.userId || !req.publicSignKey || !req.publicDHKey) return { ok: false, reason: 'missing_keys' }
+    const { useIdentityStore } = await import('./identityStore')
+    const identity = useIdentityStore()
+    if (!identity.userId || req.userId === identity.userId) return { ok: false, reason: 'key_conflict' }
+    if (await isBanned(req.serverId, req.userId).catch(() => true)) return { ok: false, reason: 'banned' }
+
+    const knownSign = await defaultDeps.knownSignKeys(req.userId)
+    if (knownSign.length > 0 && !knownSign.includes(req.publicSignKey)) return { ok: false, reason: 'key_conflict' }
+    await ensureMembers(req.serverId)
+    for (const byUser of Object.values(members.value)) {
+      const dh = byUser[req.userId]?.publicDHKey
+      if (dh && dh !== req.publicDHKey) return { ok: false, reason: 'key_conflict' }
+    }
+
+    const existing = members.value[req.serverId]?.[req.userId]
+    const now = new Date().toISOString()
+    await upsertMember({
+      userId:        req.userId,
+      serverId:      req.serverId,
+      displayName:   req.displayName,
+      publicSignKey: req.publicSignKey,
+      publicDHKey:   req.publicDHKey,
+      roles:         existing?.roles ?? ['member'],
+      joinedAt:      existing?.joinedAt ?? now,
+      onlineStatus:  'online',
+    })
+    const admission = signAdmission({
+      serverId:      req.serverId,
+      userId:        req.userId,
+      publicSignKey: req.publicSignKey,
+      publicDHKey:   req.publicDHKey,
+      admittedBy:    identity.userId,
+      issuedAt:      now,
+    })
+    return { ok: true, admission }
   }
 
   /**
@@ -1228,6 +1309,8 @@ export const useServersStore = defineStore('servers', () => {
     publicDHKey: string
     roles: string[]
     joinedAt: string
+    /** Join proof from the admitting member; omitted only for the server owner. */
+    admission?: MemberAdmission
   }): Promise<void> {
     const { useMessagesStore } = await import('./messagesStore')
     const messagesStore = useMessagesStore()
@@ -1350,6 +1433,7 @@ export const useServersStore = defineStore('servers', () => {
     loadInviteCodes,
     createInviteToken,
     validateInviteToken,
+    admitMember,
     revokeInviteCode,
     logModAction,
     kickMember,

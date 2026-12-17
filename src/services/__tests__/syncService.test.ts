@@ -868,6 +868,7 @@ describe('syncService._onPush — mutation authorization', () => {
   let mallory: User
   let cryptoService: typeof import('@/services/cryptoService').cryptoService
   let signMutation: typeof import('@/services/mutationAuth').signMutation
+  let signAdmission: typeof import('@/services/mutationAuth').signAdmission
   let mutationToRow: typeof import('@/services/mutationAuth').mutationToRow
 
   async function makeUser(): Promise<User> {
@@ -897,7 +898,7 @@ describe('syncService._onPush — mutation authorization', () => {
 
   beforeAll(async () => {
     ;({ cryptoService } = await import('@/services/cryptoService'))
-    ;({ signMutation, mutationToRow } = await vi.importActual<typeof import('@/services/mutationAuth')>('@/services/mutationAuth'))
+    ;({ signMutation, signAdmission, mutationToRow } = await vi.importActual<typeof import('@/services/mutationAuth')>('@/services/mutationAuth'))
     await cryptoService.init()
     alice   = await makeUser()
     bob     = await makeUser()
@@ -907,6 +908,12 @@ describe('syncService._onPush — mutation authorization', () => {
   beforeEach(async () => {
     vi.clearAllMocks()
     for (const key of Object.keys(mockMembers)) delete mockMembers[key]
+    // srv-1 is owned by alice; bob is a member
+    mockServers['srv-1'] = { id: 'srv-1', ownerId: 'user-alice' }
+    mockMembers['srv-1'] = {
+      'user-alice': { userId: 'user-alice', roles: ['owner', 'admin'], publicSignKey: alice.pub },
+      'user-bob':   { userId: 'user-bob',   roles: ['member'],         publicSignKey: bob.pub },
+    }
     const actual = await vi.importActual<typeof import('@/services/mutationAuth')>('@/services/mutationAuth')
     mockAuthorize.mockImplementation(actual.authorizeMutation)
     const keys: Record<string, string[]> = { 'user-alice': [alice.pub], 'user-bob': [bob.pub] }
@@ -974,6 +981,53 @@ describe('syncService._onPush — mutation authorization', () => {
     expect(savedIds()).toEqual([])
   })
 
+  /** A member_join for `userId`, admitted by `admitter` (named `admitterId`). */
+  async function admittedJoin(user: User, userId: string, admitter: User, admitterId: string) {
+    await cryptoService.loadKeys(admitter.signSecret, admitter.dhSecret)
+    const admission = signAdmission({
+      serverId: 'srv-1', userId, publicSignKey: user.pub, publicDHKey: 'dh',
+      admittedBy: admitterId, issuedAt: '2025-06-01T00:00:00.000Z',
+    })
+    return signedRow(user, {
+      id: `mut-${userId}-join`, type: 'member_join', targetId: userId, channelId: '__server__', authorId: userId,
+      newContent: JSON.stringify({ userId, serverId: 'srv-1', publicSignKey: user.pub, publicDHKey: 'dh', roles: ['member'], admission }),
+      logicalTs: '1750000000000-000001', createdAt: '2025-06-01T00:00:00.000Z',
+    })
+  }
+
+  it('drops a member_join without an admission', async () => {
+    const carol = await makeUser()
+    const join = await signedRow(carol, {
+      id: 'mut-carol-join', type: 'member_join', targetId: 'user-carol', channelId: '__server__',
+      authorId: 'user-carol',
+      newContent: JSON.stringify({ userId: 'user-carol', serverId: 'srv-1', publicSignKey: carol.pub, publicDHKey: 'dh', roles: ['member'] }),
+      logicalTs: '1750000000000-000001', createdAt: '2025-06-01T00:00:00.000Z',
+    })
+    await push('__server__', [join])
+    expect(savedIds()).toEqual([])
+  })
+
+  it('accepts a join whose admitter joins later in the same batch', async () => {
+    const carol = await makeUser()
+    const dave  = await makeUser()
+    // carol was admitted by dave, dave by bob; carol's join comes first on the wire
+    const carolJoin = await admittedJoin(carol, 'user-carol', dave, 'user-dave')
+    const daveJoin  = await admittedJoin(dave, 'user-dave', bob, 'user-bob')
+    await push('__server__', [carolJoin, daveJoin])
+    expect(savedIds()).toEqual(['mut-user-dave-join', 'mut-user-carol-join'])
+  })
+
+  it('drops a channel_delete by a plain member, stores the owner\'s', async () => {
+    const del = (user: User, authorId: string) => signedRow(user, {
+      id: `mut-del-${authorId}`, type: 'channel_delete', targetId: 'chan-1', channelId: '__server__',
+      authorId, newContent: JSON.stringify({ serverId: 'srv-1' }),
+      logicalTs: '1750000000000-000004', createdAt: '2025-06-01T00:00:00.000Z',
+    })
+    await push('__server__', [await del(bob, 'user-bob'), await del(alice, 'user-alice')])
+    expect(savedIds()).toEqual(['mut-del-user-alice'])
+    expect(mockApplyChannelMutation).toHaveBeenCalledTimes(1)
+  })
+
   it('applies member_join before later rows of the same batch that need its key', async () => {
     const carol = await makeUser()
     const profile = await signedRow(carol, {
@@ -981,15 +1035,10 @@ describe('syncService._onPush — mutation authorization', () => {
       authorId: 'user-carol', newContent: JSON.stringify({ serverId: 'srv-1', bio: 'hi' }),
       logicalTs: '1750000000000-000003', createdAt: '2025-06-01T00:00:00.000Z',
     })
-    const join = await signedRow(carol, {
-      id: 'mut-carol-join', type: 'member_join', targetId: 'user-carol', channelId: '__server__',
-      authorId: 'user-carol',
-      newContent: JSON.stringify({ userId: 'user-carol', serverId: 'srv-1', publicSignKey: carol.pub, publicDHKey: 'dh', roles: ['member'] }),
-      logicalTs: '1750000000000-000001', createdAt: '2025-06-01T00:00:00.000Z',
-    })
+    const join = await admittedJoin(carol, 'user-carol', bob, 'user-bob')
     // The profile update is first on the wire; the join must still be applied first.
     await push('__server__', [profile, join])
-    expect(savedIds()).toEqual(['mut-carol-join', 'mut-carol-profile'])
+    expect(savedIds()).toEqual(['mut-user-carol-join', 'mut-carol-profile'])
     expect(mockUpdateMemberProfile).toHaveBeenCalledWith('srv-1', 'user-carol', expect.objectContaining({ bio: 'hi' }))
   })
 })
