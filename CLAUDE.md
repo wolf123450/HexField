@@ -483,7 +483,7 @@ Check [`docs/TODO.md`](docs/TODO.md) for detailed task-level progress.
 | 4 — Reactions & Emoji | Complete |
 | 4b — Device Linking | Complete |
 | 5 — Voice & Screen Share | Complete |
-| 5b — P2P File Attachments | Pending |
-| 5c — NAT Relay | Pending |
+| 5b — P2P File Attachments | Complete (follow-ups in TODO) |
+| 5c — NAT Relay | In progress (network-compatibility plan) |
 | 6 — Polish & Hardening | Pending |
 | Stretch — Matrix Compatibility | Pending |
