@@ -70,7 +70,7 @@ onMounted(async () => {
     if (!connected) {
       try {
         statusMsg.value = 'Falling back to rendezvous signaling…'
-        await networkStore.connectRendezvousForJoin(identityStore.userId ?? '', invite.rendezvous)
+        await networkStore.connectRendezvousForJoin(identityStore.userId ?? '', invite.rendezvous, invite.userId)
       } catch (e: unknown) {
         throw new Error(
           e instanceof Error && e.message

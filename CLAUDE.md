@@ -50,6 +50,7 @@ src-tauri/                    # Rust backend
     lib.rs                     # AppState, plugin init, invoke_handler registration
     main.rs                    # Entry point
     event_sink.rs              # EventSink: webrtc_manager/lan emit via AppHandle or a headless channel
+    rendezvous.rs              # Rendezvous WS actor (primary + join-time extra connections), probe auth
     bin/netprobe.rs            # hexfield-netprobe (--features netprobe): headless LAN/WebRTC probe
     db/
       mod.rs                   # open() — creates/opens SQLite file

@@ -12,17 +12,30 @@
 //! Joiner (mirrors JoinView: dial the host's signal endpoint, then offer):
 //!   hexfield-netprobe --id joiner --connect 10.0.1.2:7800 --peer host --pings 20
 //!
+//! Rendezvous signaling (plan step 1): both sides authenticate with an Ed25519
+//! key and exchange signals through `hexfield-server`. A joiner given both
+//! `--connect` and `--rendezvous` tries the direct dial first and falls back,
+//! like JoinView:
+//!   hexfield-netprobe --id host --rendezvous http://198.51.100.1:7700
+//!   hexfield-netprobe --id joiner --peer host --rendezvous http://198.51.100.1:7700
+//! Manual code exchange (plan step 1b): non-trickle offer/answer passed through
+//! files, standing in for the codes users paste in the Direct Connect modal:
+//!   hexfield-netprobe --id host --offer-out offer.json --answer-in answer.json
+//!   hexfield-netprobe --id joiner --offer-in offer.json --answer-out answer.json
+//!
 //! The joiner prints one JSON result line on stdout and exits 0 when the data
 //! channel opened and every ping was echoed, 1 otherwise.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hexfield_lib::event_sink::SharedSink;
 use hexfield_lib::lan::{self, LanPeers};
 use hexfield_lib::media_manager::MediaManager;
+use hexfield_lib::rendezvous::{self, SignalTxSlot};
 use hexfield_lib::webrtc_manager::WebRTCManager;
 use serde_json::{json, Value};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
@@ -35,6 +48,16 @@ Usage: hexfield-netprobe --id <userId> [options]
   --listen-port <port>   Run the LAN signal server on this port (host role)
   --connect <addr:port>  Dial a host's signal server (joiner role; needs --peer)
   --peer <userId>        The host's userId
+  --rendezvous <url>     Authenticate with this hexfield-server (http://host:port)
+                         and signal through its /ws. Host: no --listen-port needed.
+                         Joiner: with --peer; with --connect too, the direct dial
+                         is tried first and the rendezvous is the fallback
+  --dial-timeout-secs <n> Joiner: give up the direct dial after n s when
+                         --rendezvous is the fallback (default 5)
+  --offer-out <file>     Host, manual exchange: write the offer here, then wait
+  --answer-in <file>     for the answer in this file (both needed)
+  --offer-in <file>      Joiner, manual exchange: wait for the offer in this file,
+  --answer-out <file>    write the answer here (both needed)
   --ice <url>            ICE server URL, repeatable (stun:… / turn:…). Default: Google STUN
   --turn-user <user>     Username for turn: URLs
   --turn-pass <pass>     Credential for turn: URLs
@@ -59,6 +82,12 @@ struct Args {
     listen_port: Option<u16>,
     connect: Option<(String, u16)>,
     peer: Option<String>,
+    rendezvous: Option<String>,
+    dial_timeout_secs: u64,
+    offer_out: Option<PathBuf>,
+    answer_in: Option<PathBuf>,
+    offer_in: Option<PathBuf>,
+    answer_out: Option<PathBuf>,
     ice: Vec<String>,
     turn_user: String,
     turn_pass: String,
@@ -80,6 +109,12 @@ fn parse_args() -> Result<Args, String> {
         listen_port: None,
         connect: None,
         peer: None,
+        rendezvous: None,
+        dial_timeout_secs: 5,
+        offer_out: None,
+        answer_in: None,
+        offer_in: None,
+        answer_out: None,
         ice: Vec::new(),
         turn_user: String::new(),
         turn_pass: String::new(),
@@ -109,6 +144,15 @@ fn parse_args() -> Result<Args, String> {
                 args.connect = Some((addr.to_string(), port));
             }
             "--peer" => args.peer = Some(value("--peer")?),
+            "--rendezvous" => args.rendezvous = Some(value("--rendezvous")?),
+            "--dial-timeout-secs" => {
+                args.dial_timeout_secs =
+                    value("--dial-timeout-secs")?.parse().map_err(|e| format!("--dial-timeout-secs: {e}"))?
+            }
+            "--offer-out" => args.offer_out = Some(value("--offer-out")?.into()),
+            "--answer-in" => args.answer_in = Some(value("--answer-in")?.into()),
+            "--offer-in" => args.offer_in = Some(value("--offer-in")?.into()),
+            "--answer-out" => args.answer_out = Some(value("--answer-out")?.into()),
             "--ice" => args.ice.push(value("--ice")?),
             "--turn-user" => args.turn_user = value("--turn-user")?,
             "--turn-pass" => args.turn_pass = value("--turn-pass")?,
@@ -150,13 +194,43 @@ fn parse_args() -> Result<Args, String> {
     if args.id.is_empty() {
         return Err("--id is required".into());
     }
-    if args.connect.is_some() != args.peer.is_some() {
-        return Err("--connect and --peer must be given together".into());
-    }
-    if args.connect.is_none() && args.listen_port.is_none() {
-        return Err("give --listen-port (host) or --connect/--peer (joiner)".into());
-    }
+    validate(&args)?;
     Ok(args)
+}
+
+/// Which role the arguments select, and whether the combination is usable.
+fn validate(args: &Args) -> Result<(), String> {
+    if args.offer_out.is_some() != args.answer_in.is_some() {
+        return Err("--offer-out and --answer-in must be given together".into());
+    }
+    if args.offer_in.is_some() != args.answer_out.is_some() {
+        return Err("--offer-in and --answer-out must be given together".into());
+    }
+    let manual_host = args.offer_out.is_some();
+    let manual_joiner = args.offer_in.is_some();
+    if manual_host && manual_joiner {
+        return Err("a probe is either the manual host (--offer-out) or the manual joiner (--offer-in)".into());
+    }
+    if manual_joiner {
+        if args.connect.is_some() || args.peer.is_some() {
+            return Err("--offer-in takes the peer from the offer; drop --connect/--peer".into());
+        }
+        return Ok(());
+    }
+    if args.connect.is_some() && args.peer.is_none() {
+        return Err("--connect needs --peer".into());
+    }
+    if args.peer.is_some() && args.connect.is_none() && args.rendezvous.is_none() {
+        return Err("--peer needs --connect and/or --rendezvous".into());
+    }
+    let joiner = args.peer.is_some();
+    if !joiner && args.listen_port.is_none() && args.rendezvous.is_none() && !manual_host {
+        return Err("give --listen-port, --rendezvous or --offer-out (host), or --peer (joiner)".into());
+    }
+    if joiner && manual_host {
+        return Err("--offer-out is a host option; drop --peer".into());
+    }
+    Ok(())
 }
 
 fn ice_servers(args: &Args) -> Vec<RTCIceServer> {
@@ -211,6 +285,10 @@ enum ProbeEvent {
     Connected(String),
     Disconnected(String),
     Pong(u64),
+    /// Rendezvous WebSocket state (`connecting`, `connected`, `disconnected`, `error`).
+    RendezvousState(String),
+    /// The rendezvous server says this user is not connected to it.
+    PeerUnavailable(String),
 }
 
 struct Probe {
@@ -219,22 +297,33 @@ struct Probe {
     media: Arc<MediaManager>,
     sink: SharedSink,
     lan_peers: Arc<LanPeers>,
+    /// Primary rendezvous connection (`--rendezvous`); empty otherwise.
+    rendezvous_tx: Arc<SignalTxSlot>,
     events: UnboundedReceiver<(String, Value)>,
     /// Set when the manager fell back to a relay-only re-offer.
     relay_retried: bool,
 }
 
 impl Probe {
+    /// Send a signal the way `signal_send` does: the LAN route to the peer
+    /// if one is registered, else the rendezvous connection.
     async fn send_lan(&self, to: &str, msg: Value) {
         log::debug!("[netprobe] → {to}: {} {}", msg["type"], msg["candidate"]["candidate"]);
-        let peers = self.lan_peers.lock().await;
-        match peers.get(to) {
-            Some((_, tx)) => {
-                if tx.send(msg).is_err() {
-                    log::warn!("[netprobe] LAN sender for {to} closed");
+        let lan_tx = self.lan_peers.lock().await.get(to).map(|(_, tx)| tx.clone());
+        if let Some(tx) = lan_tx {
+            if tx.send(msg).is_err() {
+                log::warn!("[netprobe] LAN sender for {to} closed");
+            }
+            return;
+        }
+        let rdv_tx = self.rendezvous_tx.lock().ok().and_then(|g| g.clone());
+        match rdv_tx {
+            Some(tx) => {
+                if tx.send(msg).await.is_err() {
+                    log::warn!("[netprobe] rendezvous sender closed; signal to {to} dropped");
                 }
             }
-            None => log::warn!("[netprobe] no LAN route to {to}; signal dropped"),
+            None => log::warn!("[netprobe] no LAN or rendezvous route to {to}; signal dropped"),
         }
     }
 
@@ -261,6 +350,10 @@ impl Probe {
                     },
                 });
                 self.send_lan(&to, msg).await;
+            }
+            "signal_state" => return p.as_str().map(|st| ProbeEvent::RendezvousState(st.to_string())),
+            "signal_message" if p.get("type").and_then(Value::as_str) == Some("peer_unavailable") => {
+                return Some(ProbeEvent::PeerUnavailable(s("to")));
             }
             "signal_message" => {
                 let from = s("from");
@@ -327,9 +420,15 @@ impl Probe {
     }
 }
 
-async fn run_host(mut probe: Probe, timeout: Option<Duration>) -> i32 {
+async fn run_host(mut probe: Probe, timeout: Option<Duration>, manual: Option<(PathBuf, PathBuf)>) -> i32 {
     // Year-long deadline stands in for "run until killed".
     let deadline = Instant::now() + timeout.unwrap_or(Duration::from_secs(365 * 24 * 3600));
+    if let Some((offer_out, answer_in)) = manual {
+        if let Err(e) = host_manual_exchange(&mut probe, &offer_out, &answer_in, deadline).await {
+            println!("{}", json!({ "event": "manual_failed", "error": e }));
+            return 1;
+        }
+    }
     while Instant::now() < deadline {
         match probe.next(deadline).await {
             Some(ProbeEvent::Connected(peer)) => {
@@ -343,7 +442,10 @@ async fn run_host(mut probe: Probe, timeout: Option<Duration>) -> i32 {
             Some(ProbeEvent::Disconnected(peer)) => {
                 println!("{}", json!({ "event": "disconnected", "peer": peer }));
             }
-            Some(ProbeEvent::Pong(_)) => {}
+            Some(ProbeEvent::RendezvousState(state)) => {
+                println!("{}", json!({ "event": "rendezvous", "state": state }));
+            }
+            Some(ProbeEvent::Pong(_)) | Some(ProbeEvent::PeerUnavailable(_)) => {}
             None => break,
         }
     }
@@ -380,9 +482,7 @@ impl EchoStats {
 
 async fn run_joiner(
     mut probe: Probe,
-    addr: String,
-    port: u16,
-    peer: String,
+    signal: JoinSignal,
     pings: u32,
     ping_timeout: Duration,
     ping_interval: Duration,
@@ -391,43 +491,33 @@ async fn run_joiner(
 ) -> i32 {
     let started = Instant::now();
     let deadline = started + timeout;
-    let mut result = json!({ "ok": false, "peer": peer, "endpoint": format!("{addr}:{port}") });
+    let mut result = json!({ "ok": false });
 
-    // 1. Signaling: the same direct dial JoinView does via lan_connect_peer.
-    let dial = lan::connect_to_lan_peer(
-        peer.clone(), addr, port, probe.id.clone(), probe.lan_peers.clone(), probe.sink.clone(),
-    );
-    if let Err(e) = tokio::time::timeout_at(deadline.into(), dial).await.unwrap_or(Err("timed out".into())) {
-        result["stage"] = json!("signal");
-        result["error"] = json!(e);
-        println!("{result}");
-        return 1;
-    }
-    // connect_to_lan_peer registers the route from a spawned task.
-    while !probe.lan_peers.lock().await.contains_key(&peer) {
-        if Instant::now() >= deadline {
-            result["stage"] = json!("signal");
-            result["error"] = json!("LAN route never registered");
+    // 1. Signaling (direct dial, rendezvous or manual codes), then the offer.
+    let peer = match join_signal(&mut probe, signal, deadline, &mut result).await {
+        Ok(peer) => peer,
+        Err((stage, e)) => {
+            result["stage"] = json!(stage);
+            result["error"] = json!(e);
             println!("{result}");
             return 1;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    };
     result["signal_ms"] = json!(started.elapsed().as_millis() as u64);
 
-    // 2. ICE + DTLS + SCTP: offer and wait for the data channel to open.
-    if let Err(e) = probe.mgr.create_offer(&peer, &probe.media, &probe.sink).await {
-        result["stage"] = json!("offer");
-        result["error"] = json!(e);
-        println!("{result}");
-        return 1;
-    }
+    // 2. ICE + DTLS + SCTP: wait for the data channel to open.
     loop {
         match probe.next(deadline).await {
             Some(ProbeEvent::Connected(p)) if p == peer => break,
             Some(ProbeEvent::Disconnected(p)) if p == peer => {
                 result["stage"] = json!("ice");
                 result["error"] = json!("peer connection failed");
+                println!("{result}");
+                return 1;
+            }
+            Some(ProbeEvent::PeerUnavailable(p)) if p == peer => {
+                result["stage"] = json!("signal");
+                result["error"] = json!("peer_unavailable: the host is not connected to the rendezvous server");
                 println!("{result}");
                 return 1;
             }
@@ -502,6 +592,167 @@ async fn run_joiner(
     if ok { 0 } else { 1 }
 }
 
+/// How the joiner reaches the host for signaling.
+enum JoinSignal {
+    /// Direct dial to the host's signal server, optionally falling back to the
+    /// rendezvous connection (JoinView's order).
+    Dial { addr: String, port: u16, peer: String, rendezvous_fallback: bool, dial_timeout: Duration },
+    /// Rendezvous only.
+    Rendezvous { peer: String },
+    /// Manual code exchange through files.
+    Manual { offer_in: PathBuf, answer_out: PathBuf },
+}
+
+/// Set up signaling and start the WebRTC handshake. Returns the host's userId,
+/// or the failed stage and error. Records `signal` (lan|rendezvous|manual),
+/// `peer` and `endpoint` in `result`.
+async fn join_signal(
+    probe: &mut Probe,
+    signal: JoinSignal,
+    deadline: Instant,
+    result: &mut Value,
+) -> Result<String, (&'static str, String)> {
+    let (peer, via_rendezvous) = match signal {
+        JoinSignal::Manual { offer_in, answer_out } => {
+            result["signal"] = json!("manual");
+            let peer = joiner_manual_exchange(probe, &offer_in, &answer_out, deadline).await.map_err(|e| ("manual", e))?;
+            result["peer"] = json!(peer);
+            // accept_offer_code already applied the offer and answered it.
+            return Ok(peer);
+        }
+        JoinSignal::Rendezvous { peer } => (peer, true),
+        JoinSignal::Dial { addr, port, peer, rendezvous_fallback, dial_timeout } => {
+            result["endpoint"] = json!(format!("{addr}:{port}"));
+            let dial_deadline = if rendezvous_fallback { deadline.min(Instant::now() + dial_timeout) } else { deadline };
+            match dial_lan(probe, &peer, addr, port, dial_deadline).await {
+                Ok(()) => (peer, false),
+                Err(e) if rendezvous_fallback => {
+                    log::info!("[netprobe] direct dial failed ({e}); falling back to the rendezvous server");
+                    result["dial_error"] = json!(e);
+                    (peer, true)
+                }
+                Err(e) => return Err(("signal", e)),
+            }
+        }
+    };
+    result["peer"] = json!(peer);
+    result["signal"] = json!(if via_rendezvous { "rendezvous" } else { "lan" });
+    if via_rendezvous {
+        wait_rendezvous_connected(probe, deadline).await.map_err(|e| ("signal", e))?;
+    }
+    probe.mgr.create_offer(&peer, &probe.media, &probe.sink).await.map_err(|e| ("offer", e))?;
+    Ok(peer)
+}
+
+/// The same direct dial JoinView does via `lan_connect_peer`.
+async fn dial_lan(probe: &Probe, peer: &str, addr: String, port: u16, deadline: Instant) -> Result<(), String> {
+    let dial = lan::connect_to_lan_peer(
+        peer.to_string(), addr, port, probe.id.clone(), probe.lan_peers.clone(), probe.sink.clone(),
+    );
+    tokio::time::timeout_at(deadline.into(), dial).await.unwrap_or(Err("timed out".into()))?;
+    // connect_to_lan_peer registers the route from a spawned task.
+    while !probe.lan_peers.lock().await.contains_key(peer) {
+        if Instant::now() >= deadline {
+            return Err("LAN route never registered".into());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Ok(())
+}
+
+/// Authenticate with the rendezvous server and open its WebSocket. The state
+/// arrives later as a `signal_state` event.
+async fn start_rendezvous(probe: &Probe, base_url: &str) -> Result<(), String> {
+    // A fresh identity per run: the server pins each user ID to its first key,
+    // and nothing else in the lab needs a stable one.
+    let mut seed = [0u8; 32];
+    seed[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    seed[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    let key = ed25519_dalek::SigningKey::from_bytes(&seed);
+    let (token, _expires_at) = rendezvous::authenticate(base_url, &probe.id, &key, "netprobe").await?;
+    rendezvous::connect(
+        &rendezvous::ws_url(base_url),
+        Some(&token),
+        probe.rendezvous_tx.clone(),
+        probe.sink.clone(),
+        rendezvous::Role::Primary,
+    )
+}
+
+/// Wait until the rendezvous WebSocket reports `connected`.
+async fn wait_rendezvous_connected(probe: &mut Probe, deadline: Instant) -> Result<(), String> {
+    loop {
+        match probe.next(deadline).await {
+            Some(ProbeEvent::RendezvousState(st)) if st == "connected" => return Ok(()),
+            Some(ProbeEvent::RendezvousState(st)) if st == "error" || st == "disconnected" => {
+                return Err(format!("rendezvous WebSocket {st}"));
+            }
+            Some(_) => {}
+            None => return Err("timed out connecting to the rendezvous server".into()),
+        }
+    }
+}
+
+// ── Manual code exchange through files ──────────────────────────────────────
+//
+// The app wraps the SDP in a signed, compressed code (directConnectService.ts);
+// the probe exchanges the same non-trickle SDP from the Rust layer as JSON
+// files `{ "v": 1, "from": <userId>, "sdp": <sdp> }`.
+
+/// Write `{ v, from, sdp }` atomically, so the reader never sees half a file.
+fn write_code_file(path: &Path, from: &str, sdp: &str) -> Result<(), String> {
+    let body = json!({ "v": 1, "from": from, "sdp": sdp }).to_string();
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, body).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("rename to {}: {e}", path.display()))
+}
+
+/// Parse a code file into `(from, sdp)`.
+fn parse_code_file(text: &str) -> Result<(String, String), String> {
+    let v: Value = serde_json::from_str(text).map_err(|e| format!("bad code file: {e}"))?;
+    if v.get("v").and_then(Value::as_u64) != Some(1) {
+        return Err("unsupported code file version".into());
+    }
+    let field = |k: &str| {
+        v.get(k).and_then(Value::as_str).filter(|x| !x.is_empty()).map(str::to_string)
+            .ok_or_else(|| format!("code file has no {k}"))
+    };
+    Ok((field("from")?, field("sdp")?))
+}
+
+/// Poll for a code file until `deadline`, while still routing events.
+async fn wait_code_file(probe: &mut Probe, path: &Path, deadline: Instant) -> Result<(String, String), String> {
+    loop {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            return parse_code_file(&text);
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("timed out waiting for {}", path.display()));
+        }
+        let tick = Instant::now() + Duration::from_millis(100);
+        while probe.next(tick.min(deadline)).await.is_some() {}
+    }
+}
+
+const MANUAL_SESSION: &str = "netprobe-manual";
+
+async fn host_manual_exchange(probe: &mut Probe, offer_out: &Path, answer_in: &Path, deadline: Instant) -> Result<(), String> {
+    let sdp = probe.mgr.create_offer_code(MANUAL_SESSION).await?;
+    write_code_file(offer_out, &probe.id, &sdp)?;
+    println!("{}", json!({ "event": "offer_written", "path": offer_out, "bytes": sdp.len() }));
+    let (from, answer) = wait_code_file(probe, answer_in, deadline).await?;
+    probe.mgr.apply_answer_code(MANUAL_SESSION, &from, answer, &probe.media, &probe.sink).await?;
+    println!("{}", json!({ "event": "answer_applied", "peer": from }));
+    Ok(())
+}
+
+async fn joiner_manual_exchange(probe: &mut Probe, offer_in: &Path, answer_out: &Path, deadline: Instant) -> Result<String, String> {
+    let (from, offer) = wait_code_file(probe, offer_in, deadline).await?;
+    let answer = probe.mgr.accept_offer_code(&from, offer, &probe.media, &probe.sink).await?;
+    write_code_file(answer_out, &probe.id, &answer)?;
+    Ok(from)
+}
+
 #[tokio::main]
 async fn main() {
     let args = match parse_args() {
@@ -557,18 +808,166 @@ async fn main() {
         media: Arc::new(MediaManager::new()),
         sink,
         lan_peers,
+        rendezvous_tx: Arc::default(),
         events: rx,
         relay_retried: false,
     };
 
-    let code = match (args.connect, args.peer) {
-        (Some((addr, port)), Some(peer)) => {
+    if let Some(url) = &args.rendezvous {
+        if let Err(e) = start_rendezvous(&probe, url).await {
+            if args.peer.is_some() {
+                println!("{}", json!({ "ok": false, "stage": "signal", "error": format!("rendezvous: {e}") }));
+            } else {
+                eprintln!("error: rendezvous: {e}");
+            }
+            std::process::exit(1);
+        }
+    }
+
+    let joiner = match (args.offer_in, args.answer_out, args.connect, args.peer) {
+        (Some(offer_in), Some(answer_out), _, _) => Some(JoinSignal::Manual { offer_in, answer_out }),
+        (_, _, Some((addr, port)), Some(peer)) => Some(JoinSignal::Dial {
+            addr,
+            port,
+            peer,
+            rendezvous_fallback: args.rendezvous.is_some(),
+            dial_timeout: Duration::from_secs(args.dial_timeout_secs),
+        }),
+        (_, _, None, Some(peer)) => Some(JoinSignal::Rendezvous { peer }),
+        _ => None,
+    };
+    let code = match joiner {
+        Some(signal) => {
             let timeout = Duration::from_secs(args.timeout_secs.unwrap_or(30));
             let ping_timeout = Duration::from_secs(args.ping_timeout_secs);
             let ping_interval = Duration::from_millis(args.ping_interval_ms);
-            run_joiner(probe, addr, port, peer, args.pings, ping_timeout, ping_interval, timeout, args.expect_type).await
+            run_joiner(probe, signal, args.pings, ping_timeout, ping_interval, timeout, args.expect_type).await
         }
-        _ => run_host(probe, args.timeout_secs.map(Duration::from_secs)).await,
+        None => {
+            let manual = args.offer_out.zip(args.answer_in);
+            run_host(probe, args.timeout_secs.map(Duration::from_secs), manual).await
+        }
     };
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(id: &str) -> Args {
+        Args {
+            id: id.into(),
+            listen_port: None,
+            connect: None,
+            peer: None,
+            rendezvous: None,
+            dial_timeout_secs: 5,
+            offer_out: None,
+            answer_in: None,
+            offer_in: None,
+            answer_out: None,
+            ice: Vec::new(),
+            turn_user: String::new(),
+            turn_pass: String::new(),
+            pings: 10,
+            ping_timeout_secs: 5,
+            ping_interval_ms: 0,
+            timeout_secs: None,
+            relay_only: false,
+            expect_type: None,
+            no_relay_retry: false,
+            verbose: false,
+            debug_deps: false,
+            trace_deps: false,
+        }
+    }
+
+    #[test]
+    fn validate_accepts_each_role() {
+        let mut host = args("host");
+        host.listen_port = Some(7800);
+        assert!(validate(&host).is_ok());
+
+        let mut rdv_host = args("host");
+        rdv_host.rendezvous = Some("http://r:7700".into());
+        assert!(validate(&rdv_host).is_ok());
+
+        let mut manual_host = args("host");
+        manual_host.offer_out = Some("o".into());
+        manual_host.answer_in = Some("a".into());
+        assert!(validate(&manual_host).is_ok());
+
+        let mut dial = args("joiner");
+        dial.connect = Some(("10.0.1.2".into(), 7800));
+        dial.peer = Some("host".into());
+        assert!(validate(&dial).is_ok());
+        dial.rendezvous = Some("http://r:7700".into());
+        assert!(validate(&dial).is_ok(), "dial with rendezvous fallback");
+
+        let mut rdv_joiner = args("joiner");
+        rdv_joiner.peer = Some("host".into());
+        rdv_joiner.rendezvous = Some("http://r:7700".into());
+        assert!(validate(&rdv_joiner).is_ok());
+
+        let mut manual_joiner = args("joiner");
+        manual_joiner.offer_in = Some("o".into());
+        manual_joiner.answer_out = Some("a".into());
+        assert!(validate(&manual_joiner).is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_bad_combinations() {
+        assert!(validate(&args("x")).is_err(), "no role");
+
+        let mut half = args("x");
+        half.offer_out = Some("o".into());
+        assert!(validate(&half).is_err(), "--offer-out without --answer-in");
+
+        let mut half = args("x");
+        half.answer_out = Some("a".into());
+        assert!(validate(&half).is_err(), "--answer-out without --offer-in");
+
+        let mut peer_only = args("x");
+        peer_only.peer = Some("host".into());
+        assert!(validate(&peer_only).is_err(), "--peer without a signal path");
+
+        let mut connect_only = args("x");
+        connect_only.connect = Some(("h".into(), 1));
+        assert!(validate(&connect_only).is_err(), "--connect without --peer");
+
+        let mut both = args("x");
+        both.offer_out = Some("o".into());
+        both.answer_in = Some("a".into());
+        both.offer_in = Some("o2".into());
+        both.answer_out = Some("a2".into());
+        assert!(validate(&both).is_err(), "manual host and joiner at once");
+
+        let mut manual_with_peer = args("x");
+        manual_with_peer.offer_in = Some("o".into());
+        manual_with_peer.answer_out = Some("a".into());
+        manual_with_peer.peer = Some("host".into());
+        assert!(validate(&manual_with_peer).is_err());
+    }
+
+    #[test]
+    fn code_file_round_trips() {
+        let dir = std::env::temp_dir().join(format!("netprobe-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("offer.json");
+        write_code_file(&path, "host", "v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\n").unwrap();
+        assert!(!path.with_extension("tmp").exists(), "temp file renamed away");
+        let (from, sdp) = parse_code_file(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(from, "host");
+        assert!(sdp.starts_with("v=0\r\n"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn code_file_rejects_bad_input() {
+        assert!(parse_code_file("not json").is_err());
+        assert!(parse_code_file(r#"{"v":2,"from":"h","sdp":"x"}"#).is_err());
+        assert!(parse_code_file(r#"{"v":1,"from":"","sdp":"x"}"#).is_err());
+        assert!(parse_code_file(r#"{"v":1,"from":"h"}"#).is_err());
+    }
 }
