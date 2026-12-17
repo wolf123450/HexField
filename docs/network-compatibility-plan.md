@@ -21,7 +21,7 @@ optional, and the app always tries the direct path first.
 | Symmetric NAT (CGNAT) on either side, STUN only | ❌ | Needs a relay |
 | TURN, relay-only, symmetric ↔ symmetric | ✅ ~2.1 s | Proves the relay path works |
 | TURN, all candidate types, symmetric NAT | ✅ ~2.1 s (after 3b) | Was a lab artifact (3b). If the TURN server stops relaying, the offerer retries relay-only after 15 s (3a, ~17 s) |
-| Cone ↔ cone at 3% loss / relay at 2% loss | ⚠️ flaky (3/8, 14/20; 17/20, 20/20 in step 6a) | webrtc-rs SCTP: data channel fails to open (`sctp`) or messages delayed >5 s (`echo`); SACK desync patched in 6a |
+| Cone ↔ cone at 3% loss / relay at 2% loss | ⚠️ cone 3% loss flaky (18/20, connect stage); relay 2% loss ✅ (20/20, 6a) | webrtc-ice sends one STUN Binding request per server (no retransmit), so a lost one leaves a peer without a srflx candidate (`ice`); rarer DTLS final-flight loss (`sctp`). SCTP SACK desync and delayed-ack bugs patched in 6a |
 | UDP blocked (corporate / guest Wi-Fi) | ❌ (not in lab yet) | webrtc-rs 0.17 TURN client is UDP-only; TCP/TLS are TODOs in `webrtc-ice/src/agent/agent_gather.rs` |
 
 ## Connection ladder after this plan
@@ -376,10 +376,12 @@ laptop sleep, the host restarting.
 signaling all ride on the data channel, and it stalls at 2–3% loss today.
 
 > **Partially done.** webrtc-sctp is patched (vendored, `[patch.crates-io]`)
-> and the patch clears the stall when it is triggered on purpose. The rows stay
-> `any`: the spontaneous stall did not reproduce this batch, and the remaining
-> `cone-fwd-stun-lossy` failures are a different, connect-stage mode. Details
-> below.
+> for two bugs: the SACK desync (clears the stall when it is triggered on
+> purpose) and a delayed-ack timer that stopped sending delayed SACKs (the
+> spurious T3-rtx timeouts). `symA-symB-fwd-relay-loss` is now `pass`.
+> `cone-fwd-stun-lossy` stays `any`: its failures are connect-stage, caused
+> by webrtc-ice (one STUN Binding request, no retransmit) and, more rarely, by
+> DTLS (fixed upstream in 0.17.3). Details below.
 
 - **Root cause (confirmed by reading `webrtc-sctp` 0.17.1 source and by a
   controlled lab trigger):** `AssociationInternal::process_selective_ack` in
@@ -453,16 +455,61 @@ signaling all ride on the data channel, and it stalls at 2–3% loss today.
   - `cone-fwd-stun-lossy` echo-stage misses (single pings > 5 s during a
     retransmit): none in either binary this batch (N=30 each), so there is no
     evidence either way that the patch changes them.
-  - Not chased: with `--trace-deps` on a `delay 100ms` link (no loss, no
-    faketime) the joiner logged 14 T3-rtx timeouts in 30 pings although the
-    RTT (≈400 ms) is below `RTO_MIN` (1 s), and only 2 RTT samples (Karn's
-    rule skips retransmitted chunks). A spurious T3 timer is a candidate cause
-    for slow echoes under loss.
-- Done when the `*-lossy` / `*-loss` rows pass 20 of 20 and are switched from
-  `any` back to `pass`. `symA-symB-fwd-relay-loss` passed 20/20 this batch in
-  both builds, but the same code failed 6/20 earlier, so the pass is inside
-  the row's own variance and it stays `any` until CI shows it holds.
-  `cone-fwd-stun-lossy` stays `any` (connect-stage failures, 3/20).
+- **Spurious T3-rtx timeouts (root cause found, patched).** With
+  `--trace-deps` on a `delay 100ms` link (RTT ≈400 ms, no loss) the joiner
+  logged 14 T3-rtx timeouts in 30 pings and only 2 RTT samples. Cause:
+  `AckTimer::start` (`webrtc-sctp/src/timer/ack_timer.rs`) is a no-op while
+  `close_tx` is set, and only `stop()` cleared it; the task did not clear it
+  when it fired. After the first delayed SACK the receiver armed no timer for
+  the next single DATA packet, so that SACK waited for the next message (every
+  second ping) and the sender's T3-rtx fired instead (`cwnd` to one MTU, a
+  retransmission, no RTT sample by Karn's rule). Both timer tasks also called
+  the observer for a timeout that went stale while they waited for the
+  association lock (`stop()` + `start()` meanwhile). Fixed in the patch
+  (`PATCHES.md`, "Second fix"); three timer unit tests fail on the old code.
+  Lab, same link, 30 pings 500 ms apart, 5 runs per build: **before 14
+  (joiner) / 13 (host) T3 timeouts and 2 RTT samples in every run; after 0 / 0
+  and 28–29 samples in every run.** Upstream `v0.17.x` (0.17.4) still has the
+  bug; PR text in [`upstream/webrtc-sctp-sack.md`](upstream/webrtc-sctp-sack.md).
+- **`cone-fwd-stun-lossy` connect-stage failures (root causes found, not
+  fixed here).** Lab runs in private namespaces (README recipe), N=20 per
+  build: **18/20** with this patch, **19/20** with an experimental build on
+  webrtc 0.17.4 (same two sctp fixes re-applied). CI since the first patch:
+  18/20. Every failure was at stage `ice`.
+  - `ice`: webrtc-ice 0.17.1 (and 0.17.4) `stun_request` sends **one** STUN
+    Binding request per STUN server and waits 5 s, with no retransmission
+    (RFC 8489 §6.2.1 asks for 7 tries). At 3% loss each way about 6% of
+    gathers lose the request or the reply. That peer then has only its private
+    host candidate, and the cone NATs (they drop unsolicited inbound packets)
+    leave no working pair.
+    In the 40 runs above, all 3 failures had exactly one `could not get server
+    reflexive address … deadline has elapsed` (2 on the joiner, 1 on the
+    host), and no passing run had one. The app lists two STUN servers by
+    default (`networkStore.ts`), which makes this much rarer in real use; the
+    lab row has one. Fix options: vendor-patch webrtc-ice to retransmit the
+    Binding request (500 ms RTO, doubling), or list each STUN server twice
+    (two gathers). Draft in
+    [`upstream/webrtc-ice-stun-retransmit.md`](upstream/webrtc-ice-stun-retransmit.md).
+  - `sctp` (rarer; 1 in 4 runs of one earlier batch): the joiner reached
+    `Connected` and the host stayed `Connecting` — the DTLS side that sent the
+    final flight finished, and when that flight was lost the peer's
+    retransmissions were ignored. This is webrtc-rs#921, fixed in `dtls`
+    0.17.3 (in webrtc 0.17.4). Bumping `webrtc` to 0.17.4 needs the sctp patch
+    re-vendored for 0.17.4: it applies cleanly; the bad-SACK test helper needs
+    `mtu: 0` in its `Config` (0.17.4 crate tests: 143 pass, same 2 fuzz
+    failures). 0.17.4 also adds TURN over TCP/TLS (#976, relevant to step 5).
+- **Relay row flipped to `pass`.** `symA-symB-fwd-relay-loss`: CI 20/20 in
+  every NAT-matrix run since the SACK patch merged (20 runs, 2026-09-27 to
+  2026-12-14); lab with this patch 20/20 (private namespaces) and 9/9 (shared
+  lab); SACK-patch-only build 20/20 in the same interleaved batch.
+- Lab note: the shared lab's `down` kills every `turnserver.*netlab` process,
+  also those of a lab in other namespaces. Runs made in parallel with another
+  lab user lost their STUN/TURN server mid-case (failures at `ice` and ICE
+  `Disconnected`); those runs are excluded above. Use the README's private
+  instance recipe (another coturn realm) for parallel runs.
+- Done when `cone-fwd-stun-lossy` passes 20 of 20 and is switched from `any`
+  back to `pass`: needs the STUN retransmit (or a second STUN server in the
+  row) and the 0.17.4 DTLS fix.
 
 **6b. Media.**
 - Probe: send a synthetic Opus audio track (and optionally video) and report

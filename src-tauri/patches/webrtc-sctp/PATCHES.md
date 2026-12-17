@@ -2,7 +2,7 @@
 
 This directory is the crates.io release of `webrtc-sctp` **0.17.1**
 (webrtc-rs/webrtc commit `e9fe1bc4207a0c6b8d28d5583a118419be60f3c2`,
-path `sctp/`), with one fix applied. It is wired in by `[patch.crates-io]` in
+path `sctp/`), with two fixes applied. It is wired in by `[patch.crates-io]` in
 `src-tauri/Cargo.toml`. The first commit that adds this directory is the
 unmodified upstream copy, so `git diff <that commit> -- src-tauri/patches/webrtc-sctp`
 shows the whole patch.
@@ -63,9 +63,50 @@ Run them from this directory, with a target dir of its own:
 two failures in `fuzz_artifact_test`. They exist upstream too: those tests read
 a `fuzz/artifacts` directory that the crates.io package does not ship.
 
+## Second fix: delayed SACK never sent (spurious T3-rtx timeouts)
+
+### The bug
+
+`AckTimer::start` (`src/timer/ack_timer.rs`) does nothing while `close_tx` is
+`Some`. Only `stop()` clears it; the timer task does not clear it when it
+fires. The receiver delays a SACK (`AckState::Delay`, 200 ms `ACK_INTERVAL`)
+for a single DATA packet and starts this timer. After the first delayed SACK
+the timer stays "running", so the next `start()` returns `false` and no timer
+is armed. That SACK is only sent when another DATA chunk arrives (the second
+packet triggers an immediate SACK, which calls `stop()`). With one message at
+a time (chat, pings) every second message is not acknowledged: the sender's
+T3-rtx timer fires (RTO >= 1 s), cuts `cwnd` to one MTU, retransmits, and the
+retransmission is acknowledged. Karn's rule then skips the RTT sample, so the
+RTO is computed from very few samples.
+
+NAT lab, `delay 100ms` (RTT about 400 ms, no loss), 30 pings 500 ms apart,
+`--trace-deps`: the unpatched crate logs 14 T3-rtx timeouts on the joiner and
+13 on the host, with 2 RTT samples; this copy logs 0 and 0, with 29 samples
+(plan step 6a has the full numbers).
+
+A second, rarer race is in both timers: the task can fire, then wait for the
+observer (association) lock while the lock holder calls `stop()` and
+`start()` (R3 restart of T3-rtx on a SACK). The stale task then still calls
+the observer: a spurious retransmission timeout. In `RtxTimer` the failure
+branch can also clear the new timer's `close_tx`.
+
+### The fix
+
+- `AckTimer::close_tx` is an `Arc<std::sync::Mutex<Option<Sender>>>` shared
+  with the timer task. When the timer fires, the task clears it, so the next
+  `start()` arms a new timer.
+- Both timer tasks check, after they get the observer lock, whether their
+  close channel is disconnected (`try_recv()` returns `Disconnected` after
+  `stop()`). If so, the timeout is stale and the observer is not called.
+
+Unit tests (all three fail on the unpatched code): `test_ack_timer_restarts_after_timeout`,
+`test_ack_timer_stop_while_waiting_for_observer` and
+`test_rtx_timer_stale_timeout_after_restart` in `src/timer/timer_test.rs`.
+
 ## Dropping the patch
 
-When an upstream `webrtc-sctp` release contains an equivalent fix:
+When an upstream `webrtc-sctp` release contains equivalent fixes for both bugs
+(0.17.4, the last release checked, contains neither):
 
 1. Delete the `[patch.crates-io]` block from `src-tauri/Cargo.toml`.
 2. Delete `src-tauri/patches/webrtc-sctp/`.
@@ -76,5 +117,11 @@ If `webrtc` is bumped while the patch is kept, re-vendor the matching
 `webrtc-sctp` version and re-apply the fix: `[patch]` only applies when the
 versions match, and cargo prints `Patch webrtc-sctp ... was not used` otherwise.
 Check with `cargo tree -i webrtc-sctp` (the path must point here).
+
+Tried on 0.17.4 (2026-12-16, experiment only): `git diff <vendor commit> HEAD --
+src-tauri/patches/webrtc-sctp/src` applies to the 0.17.4 crate with `patch -p4`
+(offsets only). The bad-SACK test helper `sack_test_association` then needs
+`mtu: 0,` in its `Config` (0.17.4 added the field). Result: 143 tests pass,
+plus the same 2 `fuzz_artifact_test` failures, and the app builds.
 
 Draft upstream issue and PR text: `docs/upstream/webrtc-sctp-sack.md`.
