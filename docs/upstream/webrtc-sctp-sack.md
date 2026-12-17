@@ -6,6 +6,13 @@ the `v0.17.x` branch. Our patch lives in
 `src-tauri/patches/webrtc-sctp/` (see `PATCHES.md` there); lab numbers are in
 `docs/network-compatibility-plan.md` step 6a.
 
+**Status (2026-12-16).** #914 is closed. The maintainer does not actively
+maintain `v0.17.x` but accepts bug-fix PRs for it, and recommends newer
+versions (`v0.2x`, `master`). `webrtc-sctp` 0.17.4 (2026-12-14, the current
+`v0.17.x` head) still has both bugs in this file: the SACK desync and the
+delayed-ack timer (second draft, at the end). Both PRs would target
+`v0.17.x`. Nothing has been posted beyond the issue.
+
 Before posting, check that the bug is still present on webrtc-rs `master`
 (`sctp/src/association/association_internal.rs`, `process_selective_ack`) and
 rebase the patch onto it. Also search existing issues for
@@ -138,3 +145,51 @@ every message; each run logged `Invalid SystemTime` once and then
 unmodified crate at 2–3% loss, so we cannot say how often the other triggers
 (for example a gap block naming a TSN that is not in flight) happen in
 practice.
+
+---
+
+## Second pull request: delayed-ack timer
+
+Bug found while chasing spurious T3-rtx timeouts in the same lab. Local fix:
+`src-tauri/patches/webrtc-sctp/src/timer/` (`PATCHES.md`, "Second fix").
+It needs no issue first; the body below explains it.
+
+**Title:** sctp: re-arm the delayed-ack timer after it fires; drop stale timer callbacks
+
+**Body:**
+
+`AckTimer::start` returns `false` while `close_tx` is `Some`, and only
+`stop()` clears it. The timer task does not clear it when it fires. So after
+the first delayed SACK the timer looks "running" forever: the next
+`handle_chunk_end` in `AckState::Delay` calls `start()`, which does nothing,
+and the SACK is only sent when another DATA chunk arrives (the immediate-ack
+path calls `stop()`, which resets the timer). For one message at a time,
+every second message is not acknowledged. The sender's T3-rtx timer fires,
+`cwnd` drops to one MTU and the chunk is retransmitted; Karn's rule then
+skips the RTT sample, so the RTO rests on very few samples.
+
+A second, rarer race affects both `AckTimer` and `RtxTimer`: the timer task
+fires and waits for the observer lock while the lock holder calls `stop()`
+and `start()` (for example the R3 restart of T3-rtx when a SACK acks the
+earliest outstanding TSN). When the task gets the lock it still calls the
+observer, which is a spurious timeout. In `RtxTimer` the failure branch can
+also clear the new timer's `close_tx`.
+
+This PR:
+
+- shares `AckTimer::close_tx` with the timer task (`Arc<std::sync::Mutex<..>>`;
+  the methods stay sync), and the task clears it when it fires;
+- in both timers, after the task gets the observer lock, it checks
+  `close_rx.try_recv()`; `Disconnected` means `stop()` ran, so the timeout is
+  stale and the observer is not called.
+
+**Tests** (`timer_test.rs`): the ack timer fires twice across two `start()`
+calls; a stop and restart while the task waits for the observer lock does not
+call the observer and leaves the new timer armed (ack and rtx timer). All
+three fail on the current code.
+
+**Integration result:** two webrtc-rs peers in a network-namespace lab,
+100 ms delay each way (RTT about 400 ms, no loss), 30 data-channel echoes
+500 ms apart. Before: 14 T3-rtx timeouts on one peer and 13 on the other,
+with 2 RTT samples, in each of 5 runs. After: 0 and 0, with 28-29 RTT
+samples, in each of 5 runs.
