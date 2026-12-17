@@ -30,7 +30,7 @@
 # Usage (needs root, iproute2, iptables, coturn):
 #   netlab.sh up [--nat-a cone|symmetric] [--nat-b cone|symmetric] [--forward-host] [--netem "<args>"] [--no-pub-route]
 #   netlab.sh down
-#   netlab.sh case <name> <nat-a> <nat-b> <forward:yes|no> <ice:stun|turn|relay> <netem|-> <expect:pass|fail|any> [type:lan|direct|relay|-] [route|noroute]
+#   netlab.sh case <name> <nat-a> <nat-b> <forward:yes|no> <ice:stun|turn|relay> <netem|-> <expect:pass|fail|any> [type:lan|direct|relay|-] [route|noroute] [event:flap|rebind|host-restart|-]
 #   netlab.sh matrix            # run the built-in case list, compare against expectations
 #
 # Env: PROBE=path to hexfield-netprobe (default src-tauri/target/debug/hexfield-netprobe)
@@ -41,6 +41,22 @@
 #      JOINER_ENV=extra environment for the joiner probe only (e.g. an LD_PRELOAD
 #                 libfaketime setup to step its wall clock; see README)
 #      PCAP=1 captures the "internet" bridge to $OUT/<case>.pcap (needs tcpdump)
+#      RECOVERY_SECS=joiner run time for event rows (default 60); the event is
+#                 injected EVENT_AT seconds after the joiner starts (default 15)
+#
+# Event rows (plan step 4) run the joiner in long-run mode (--duration) and
+# inject a network change mid-session; they pass when echoes flow again by the
+# end of the run:
+#   flap          peerB's eth0 goes down for FLAP_SECS (default 5), then up
+#                 (the default route is restored, as DHCP would)
+#   rebind        natA forgets its UDP mappings (a NAT timeout or reboot): with
+#                 a 1 s UDP timeout, UDP is dropped before conntrack for 3 s, so
+#                 every mapping expires and the next packet gets a new one (a
+#                 new port on a symmetric NAT, which also orphans the host's TURN
+#                 allocation). TCP (the signal connection) is untouched. The
+#                 plan's `conntrack -F` would need the conntrack tool and also
+#                 flushes the TCP entries
+#   host-restart  the host probe is killed and relaunched 3 s later
 
 set -euo pipefail
 
@@ -156,8 +172,37 @@ cmd_up() {
   log "up: natA=$nat_a natB=$nat_b forward-host=$forward netem='${netem:-none}' pub-route=$pub_route"
 }
 
+# inject_event <event> <host-pid-var> <host-cmd...>: the network change of an event row.
+inject_event() {
+  local event=$1
+  case $event in
+    flap)
+      log "event: flap peerB eth0 for ${FLAP_SECS:-5} s"
+      nsx hf-peerB ip link set eth0 down
+      sleep "${FLAP_SECS:-5}"
+      nsx hf-peerB ip link set eth0 up
+      nsx hf-peerB ip route replace default via 10.0.2.1
+      ;;
+    rebind)
+      log "event: rebind natA UDP mappings"
+      local udp_t udp_st
+      udp_t=$(nsx hf-natA sysctl -n net.netfilter.nf_conntrack_udp_timeout)
+      udp_st=$(nsx hf-natA sysctl -n net.netfilter.nf_conntrack_udp_timeout_stream)
+      nsx hf-natA sysctl -qw net.netfilter.nf_conntrack_udp_timeout=1 net.netfilter.nf_conntrack_udp_timeout_stream=1
+      # A new timeout applies when an entry next sees a packet: let the 1 s
+      # pings refresh every mapping first, then starve them.
+      sleep 2
+      nsx hf-natA iptables -t raw -I PREROUTING 1 -p udp -j DROP
+      sleep 3
+      nsx hf-natA iptables -t raw -D PREROUTING 1
+      nsx hf-natA sysctl -qw net.netfilter.nf_conntrack_udp_timeout="$udp_t" net.netfilter.nf_conntrack_udp_timeout_stream="$udp_st"
+      ;;
+    *) log "unknown event: $event"; exit 2 ;;
+  esac
+}
+
 cmd_case() { # see usage
-  local name=$1 nat_a=$2 nat_b=$3 forward=$4 ice=$5 netem=$6 expect=$7 want_type=${8:--} route=${9:-route}
+  local name=$1 nat_a=$2 nat_b=$3 forward=$4 ice=$5 netem=$6 expect=$7 want_type=${8:--} route=${9:-route} event=${10:--}
   local up_args=(--nat-a "$nat_a" --nat-b "$nat_b")
   [[ $forward == yes ]] && up_args+=(--forward-host)
   [[ $route == noroute ]] && up_args+=(--no-pub-route)
@@ -190,17 +235,41 @@ cmd_case() { # see usage
   # shellcheck disable=SC2206
   [[ -n ${PROBE_ARGS:-} ]] && extra_args=($PROBE_ARGS)
 
-  nsx hf-peerA "$PROBE" --id host --listen-port "$SIGNAL_PORT" "${ice_args[@]}" "${extra_args[@]}" \
-    >"$OUT/$name.host.out" 2>"$OUT/$name.host.err" &
+  local host_cmd=("$PROBE" --id host --listen-port "$SIGNAL_PORT" "${ice_args[@]}" "${extra_args[@]}")
+  # Not through nsx: a backgrounded function runs in a subshell, and $! must be
+  # the probe itself so host-restart can kill it (ip netns exec execs in place).
+  ip netns exec hf-peerA "${host_cmd[@]}" >"$OUT/$name.host.out" 2>"$OUT/$name.host.err" &
+  local host_pid=$!
   sleep 1
   local type_args=()
   [[ $want_type != - ]] && type_args=(--expect-type "$want_type")
   local joiner_env=()
   # shellcheck disable=SC2206
   [[ -n ${JOINER_ENV:-} ]] && joiner_env=(env $JOINER_ENV)
+  local echo_args=(--pings 20)
+  [[ $event != - ]] && echo_args=(--duration "${RECOVERY_SECS:-60}" --ping-interval-ms 1000)
   local result code=0
-  result=$(nsx hf-peerB "${joiner_env[@]}" "$PROBE" --id joiner --connect "$endpoint" --peer host \
-    --pings 20 --timeout-secs 30 "${ice_args[@]}" "${type_args[@]}" "${extra_args[@]}" 2>"$OUT/$name.joiner.err") || code=$?
+  if [[ $event == - ]]; then
+    result=$(nsx hf-peerB "${joiner_env[@]}" "$PROBE" --id joiner --connect "$endpoint" --peer host \
+      "${echo_args[@]}" --timeout-secs 30 "${ice_args[@]}" "${type_args[@]}" "${extra_args[@]}" 2>"$OUT/$name.joiner.err") || code=$?
+  else
+    nsx hf-peerB "${joiner_env[@]}" "$PROBE" --id joiner --connect "$endpoint" --peer host \
+      "${echo_args[@]}" --timeout-secs 30 "${ice_args[@]}" "${type_args[@]}" "${extra_args[@]}" \
+      >"$OUT/$name.joiner.out" 2>"$OUT/$name.joiner.err" &
+    local joiner_pid=$!
+    sleep "${EVENT_AT:-15}"
+    if [[ $event == host-restart ]]; then
+      log "event: host-restart"
+      kill "$host_pid" 2>/dev/null || true
+      wait "$host_pid" 2>/dev/null || true
+      sleep 3
+      ip netns exec hf-peerA "${host_cmd[@]}" >>"$OUT/$name.host.out" 2>>"$OUT/$name.host.err" &
+    else
+      inject_event "$event"
+    fi
+    wait "$joiner_pid" || code=$?
+    result=$(tail -n 1 "$OUT/$name.joiner.out")
+  fi
   [[ -z $pcap_pid ]] || { kill "$pcap_pid" 2>/dev/null; wait "$pcap_pid" 2>/dev/null || true; }
   cp "$OUT/coturn.log" "$OUT/$name.coturn.log" 2>/dev/null || true
   cmd_down
@@ -238,6 +307,10 @@ cmd_case() { # see usage
 #                          first failed send (plan step 3b). Passes only through
 #                          the relay-only retry (webrtc_manager.rs,
 #                          RELAY_RETRY_AFTER = 15 s); expect connect_ms ≈ 17 s
+#   *-flap / *-rebind / *-host-restart → recovery after a network change (step 4):
+#                          long-run joiner, event mid-session; pass = echoes flow
+#                          again at the end. Results report reconnects,
+#                          ice_restarts and downtime_ms
 CASES=(
   "cone-fwd-stun             cone      cone      yes stun  -                         pass direct"
   "cone-nofwd-stun           cone      cone      no  stun  -                         fail -"
@@ -252,6 +325,10 @@ CASES=(
   "symA-symB-fwd-turn        symmetric symmetric yes turn  -                         pass relay"
   "symA-coneB-fwd-turn       symmetric cone      yes turn  -                         pass relay"
   "symA-symB-fwd-turn-noroute symmetric symmetric yes turn -                         pass relay noroute"
+  "cone-fwd-stun-flap        cone      cone      yes stun  -                         pass direct route flap"
+  "symA-coneB-fwd-turn-rebind symmetric cone     yes turn  -                         pass relay  route rebind"
+  "symA-symB-fwd-relay-rebind symmetric symmetric yes relay -                        pass relay  route rebind"
+  "cone-fwd-stun-host-restart cone     cone      yes stun  -                         pass direct route host-restart"
 )
 
 cmd_matrix() {
@@ -261,7 +338,7 @@ cmd_matrix() {
   for row in "${CASES[@]}"; do
     # shellcheck disable=SC2086
     set -- $row
-    cmd_case "$1" "$2" "$3" "$4" "$5" "${6//_/ }" "$7" "$8" "${9:-route}" || failures=$((failures + 1))
+    cmd_case "$1" "$2" "$3" "$4" "$5" "${6//_/ }" "$7" "$8" "${9:-route}" "${10:--}" || failures=$((failures + 1))
   done
   write_summary
   log "$failures unexpected result(s)"
@@ -281,6 +358,8 @@ write_summary() {
       local cand ms rtt
       cand=$(jq -r '[.local_candidate, .remote_candidate] | map(. // "-") | join("→")' <<<"$json" 2>/dev/null || echo -)
       ms=$(jq -r '.connect_ms // .stage // "-"' <<<"$json" 2>/dev/null || echo -)
+      # Event rows: append downtime and how the connection recovered.
+      ms+=$(jq -r 'if .duration_s then " (down \(.downtime_ms) ms, \(.ice_restarts) ICE restarts, \(.reconnects) reconnects)" else "" end' <<<"$json" 2>/dev/null || true)
       rtt=$(jq -r '.rtt_ms_avg // "-"' <<<"$json" 2>/dev/null || echo -)
       echo "| $mark | $name | $nat | $fwd | $ice | ${netem//_/ } | $expect | $got | $cand | $ms | $rtt |"
     done <"$OUT/results.tsv"

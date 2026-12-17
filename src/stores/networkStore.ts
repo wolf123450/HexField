@@ -22,6 +22,7 @@ import {
   isValidVoiceJoin,
 } from '@/utils/peerValidator'
 import { logger } from '@/utils/logger'
+import { PeerReconnector } from '@/utils/peerReconnect'
 
 export type SignalingState = 'disconnected' | 'connecting' | 'connected' | 'error'
 
@@ -120,6 +121,27 @@ export const useNetworkStore = defineStore('network', () => {
     return peerConnectionTypes.value[userId] === 'relay'
   }
 
+  function heartbeatTimeoutFor(userId: string): number {
+    return isRelayed(userId) ? RELAYED_HEARTBEAT_TIMEOUT_MS : HEARTBEAT_TIMEOUT_MS
+  }
+
+  // ── Peer reconnect (network-compatibility-plan step 4) ────────────────────
+  // After a disconnect or a heartbeat timeout, the lower-ID side re-offers
+  // with backoff (src/utils/peerReconnect.ts).
+  let _localUserId: string | null = null
+  const peerReconnector = new PeerReconnector({
+    localUserId: () => _localUserId,
+    isHealthy: (peerId) => connectedPeers.value.includes(peerId)
+      && Date.now() - (lastHeartbeatFrom.get(peerId) ?? 0) <= heartbeatTimeoutFor(peerId),
+    shouldReconnect: async (peerId) => {
+      const { useServersStore } = await import('./serversStore')
+      const serversStore = useServersStore()
+      return serversStore.joinedServerIds.some(sid => peerId in (serversStore.members[sid] ?? {}))
+    },
+    connect: (peerId) => connectToPeer(peerId),
+    log: (message) => logger.info('network', message),
+  })
+
   function startHeartbeat() {
     if (heartbeatTimer) return
     heartbeatTimer = setInterval(async () => {
@@ -150,9 +172,10 @@ export const useNetworkStore = defineStore('network', () => {
       const serversStore = useServersStore()
       for (const peerId of [...connectedPeers.value]) {
         const last = lastHeartbeatFrom.get(peerId) ?? 0
-        const timeout = isRelayed(peerId) ? RELAYED_HEARTBEAT_TIMEOUT_MS : HEARTBEAT_TIMEOUT_MS
-        if (now - last > timeout) {
+        if (now - last > heartbeatTimeoutFor(peerId)) {
           handlePresenceUpdate(peerId, { status: 'offline' })
+          // The PC may still look connected while nothing gets through: re-offer.
+          peerReconnector.schedule(peerId, 'heartbeat timeout')
         }
       }
       // Also mark any non-connected peer that still shows online in any server.
@@ -181,6 +204,7 @@ export const useNetworkStore = defineStore('network', () => {
   async function init(localUserId: string) {
     if (initialized) return
     initialized = true
+    _localUserId = localUserId
 
     // Initialize signalingService with handlers
     await signalingService.init(
@@ -219,6 +243,8 @@ export const useNetworkStore = defineStore('network', () => {
         const { [userId]: _previous, ...otherTypes } = peerConnectionTypes.value
         peerConnectionTypes.value = connectionType ? { ...otherTypes, [userId]: connectionType } : otherTypes
         logger.info('network', 'peer connected:', userId, connectionType ?? '')
+        peerReconnector.resume()
+        peerReconnector.connected(userId)
         // Gossip identity first — member keys must be queued on the data channel
         // before startSync sends sync_neg_init, so the remote decrypts our messages
         // in the right order (SCTP preserves send order).
@@ -255,6 +281,7 @@ export const useNetworkStore = defineStore('network', () => {
         handlePresenceUpdate(userId, { status: 'offline' })
         // Clean up voice state if the peer disconnects
         handleVoicePeerDisconnect(userId)
+        peerReconnector.schedule(userId, 'disconnected')
       },
     )
 
@@ -338,6 +365,10 @@ export const useNetworkStore = defineStore('network', () => {
     listen<{ userId: string }>('webrtc_relay_retry', ({ payload }) => {
       logger.info('webrtc', 'no direct path to', payload.userId, '— retrying via TURN relay')
     }).catch(e => logger.warn('webrtc', 'webrtc_relay_retry listen failed:', e))
+
+    listen<{ userId: string; attempt: number }>('webrtc_ice_restart', ({ payload }) => {
+      logger.info('webrtc', 'ICE to', payload.userId, 'disconnected — ICE restart, attempt', payload.attempt)
+    }).catch(e => logger.warn('webrtc', 'webrtc_ice_restart listen failed:', e))
 
     listen<{ to: string; sdp: string }>('webrtc_answer', ({ payload }) => {
       sendSignal({ type: 'signal_answer', to: payload.to, from: localUserId, sdp: payload.sdp })
@@ -629,6 +660,7 @@ export const useNetworkStore = defineStore('network', () => {
       turnRefreshTimer = null
     }
     reconnectAttempt.value = 0
+    peerReconnector.stop()
     webrtcService.destroyAll()
     connectedPeers.value = []
     // Remove UPnP port mapping (non-fatal)

@@ -34,6 +34,7 @@ use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
 use webrtc::ice_transport::ice_server::RTCIceServer;
 use webrtc::interceptor::registry::Registry;
 use webrtc::peer_connection::configuration::RTCConfiguration;
+use webrtc::peer_connection::offer_answer_options::RTCOfferOptions;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::peer_connection::policy::bundle_policy::RTCBundlePolicy;
 use webrtc::peer_connection::policy::ice_transport_policy::RTCIceTransportPolicy;
@@ -201,21 +202,71 @@ struct PendingOffer {
 
 // ── Per-peer state ──────────────────────────────────────────────────────────
 
+type DcSlot = Arc<Mutex<Option<Arc<RTCDataChannel>>>>;
+
+/// Shared per-connection state that the PC and data-channel callbacks need.
+/// Every field is an `Arc`, so clones refer to the same connection.
+#[derive(Clone)]
+struct ConnState {
+    /// The negotiated data channel; None until `on_open` fires.
+    dc: DcSlot,
+    /// True while the remote description is applied; while false (offer in
+    /// flight, or an ICE restart offer awaiting its answer), remote ICE
+    /// candidates are queued instead of applied.
+    remote_desc_ready: Arc<AtomicBool>,
+    /// Once true, this connection emits no more `webrtc_disconnected`. Set
+    /// before replacing the entry (so its teardown does not tear down the
+    /// *new* connection that took its place) and by the first disconnect
+    /// event, so one connection reports its end at most once.
+    being_replaced: Arc<AtomicBool>,
+    /// While `Some`, local ICE candidates are held here instead of emitted:
+    /// an ICE restart gathers inside `create_offer`, before the restart
+    /// offer has been sent, and the remote must get the offer first.
+    ice_hold: Arc<std::sync::Mutex<Option<Vec<IceEvent>>>>,
+    /// An ICE restart loop is running for this connection.
+    restarting: Arc<AtomicBool>,
+}
+
+impl ConnState {
+    fn new() -> Self {
+        ConnState {
+            dc: Arc::new(Mutex::new(None)),
+            remote_desc_ready: Arc::new(AtomicBool::new(false)),
+            being_replaced: Arc::new(AtomicBool::new(false)),
+            ice_hold: Arc::new(std::sync::Mutex::new(None)),
+            restarting: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Claim the right to report this connection's end. True only for the
+    /// first caller, and never after the connection was replaced.
+    fn retire(&self) -> bool {
+        !self.being_replaced.swap(true, Ordering::AcqRel)
+    }
+}
+
 struct PeerEntry {
     pc: Arc<RTCPeerConnection>,
-    /// The negotiated data channel; None until `on_open` fires.
-    dc: Arc<Mutex<Option<Arc<RTCDataChannel>>>>,
-    /// Becomes true once set_remote_description has completed; guards ICE application.
-    remote_desc_ready: Arc<AtomicBool>,
-    /// Set to true before replacing this entry so its teardown callbacks don't
-    /// emit `webrtc_disconnected` for the *new* connection that took its place.
-    being_replaced: Arc<AtomicBool>,
+    /// Data channel slot, ICE gating and teardown flags (see `ConnState`).
+    conn: ConnState,
     /// Local audio track attached to this peer (None if mic not active).
     audio_track: Arc<Mutex<Option<Arc<TrackLocalStaticSample>>>>,
     /// Local video track attached to this peer (None if screen share not active).
     video_track: Arc<Mutex<Option<Arc<TrackLocalStaticSample>>>>,
     /// Which quality tier this peer is currently receiving.
     video_quality_tier: Arc<Mutex<VideoQualityTier>>,
+}
+
+impl PeerEntry {
+    fn new(pc: Arc<RTCPeerConnection>, conn: &ConnState) -> Self {
+        PeerEntry {
+            pc,
+            conn: conn.clone(),
+            audio_track: Arc::new(Mutex::new(None)),
+            video_track: Arc::new(Mutex::new(None)),
+            video_quality_tier: Arc::new(Mutex::new(VideoQualityTier::default())),
+        }
+    }
 }
 
 // ── Manager ─────────────────────────────────────────────────────────────────
@@ -295,6 +346,37 @@ const DATA_CHANNEL_STALL_CHECK_INTERVAL: std::time::Duration = std::time::Durati
 /// (60 s) with margin, so it can't fire while a legitimate single
 /// retransmission backoff is still in flight.
 const DATA_CHANNEL_STALL_TRIGGER_POLLS: u32 = 8;
+
+/// ICE restart (plan step 4). When an established connection's ICE goes
+/// `disconnected` (no traffic for 5 s; 25 s on relay-only PCs), the side that
+/// made the original offer re-offers on the same PC with new ICE
+/// credentials, so a changed network path (Wi-Fi to hotspot, a NAT that
+/// dropped its mapping, a lost TURN allocation) is found again without
+/// replacing the PC: the DTLS session, SCTP association and data channel
+/// stay. Only the original offerer restarts, so the two sides never send
+/// restart offers at the same time.
+///
+/// Wait this long after `disconnected` first, because ICE often recovers on
+/// its own from a short gap and a restart costs a full gather.
+const ICE_RESTART_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+/// Restart offers per `disconnected` episode, and the pause after each one.
+/// An offer can be lost (signaling down, local network still down), so the
+/// loop repeats until ICE is back or the PC fails (then the frontend's
+/// reconnect replaces the PC).
+const ICE_RESTART_BACKOFF: [std::time::Duration; 4] = [
+    std::time::Duration::from_secs(4),
+    std::time::Duration::from_secs(8),
+    std::time::Duration::from_secs(16),
+    std::time::Duration::from_secs(16),
+];
+
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct IceRestartEvent {
+    user_id: String,
+    /// 1-based attempt number in this `disconnected` episode.
+    attempt: usize,
+}
 
 /// Default ICE configuration: two of Google's public STUN servers, so one
 /// being unreachable doesn't cost us server-reflexive candidates.
@@ -461,58 +543,73 @@ impl WebRTCManager {
 
     // ── Internal: wire ICE, state, and on_data_channel callbacks ───────────
 
+    /// `offerer`: this side made the PC's first offer, so it owns ICE restarts.
     fn wire_callbacks(
         pc: Arc<RTCPeerConnection>,
         peer_id: String,
-        dc_slot: Arc<Mutex<Option<Arc<RTCDataChannel>>>>,
-        being_replaced: Arc<AtomicBool>,
+        conn: ConnState,
+        offerer: bool,
         media_manager: Arc<MediaManager>,
         app: SharedSink,
         manager: std::sync::Weak<Self>,
     ) {
-        // ICE candidate → relay through frontend to remote peer
+        // ICE candidate → relay through frontend to remote peer (held while
+        // an ICE restart offer is being prepared, see `ConnState::ice_hold`)
         let app_ice = app.clone();
         let pid_ice = peer_id.clone();
+        let hold_ice = conn.ice_hold.clone();
         pc.on_ice_candidate(Box::new(move |c| {
             let app2 = app_ice.clone();
             let pid2 = pid_ice.clone();
+            let hold = hold_ice.clone();
             Box::pin(async move {
-                if let Some(candidate) = c {
-                    if let Ok(init) = candidate.to_json() {
-                        let _ = app2.emit(
-                            "webrtc_ice",
-                            IceEvent {
-                                to: pid2,
-                                candidate: init.candidate,
-                                sdp_mid: init.sdp_mid,
-                                sdp_mline_index: init.sdp_mline_index,
-                            },
-                        );
-                    }
-                }
+                let Some(candidate) = c else { return };
+                let Ok(init) = candidate.to_json() else { return };
+                let event = IceEvent {
+                    to: pid2,
+                    candidate: init.candidate,
+                    sdp_mid: init.sdp_mid,
+                    sdp_mline_index: init.sdp_mline_index,
+                };
+                let event = match hold.lock() {
+                    Ok(mut held) => match held.as_mut() {
+                        Some(queue) => {
+                            queue.push(event);
+                            return;
+                        }
+                        None => event,
+                    },
+                    Err(_) => event,
+                };
+                let _ = app2.emit("webrtc_ice", event);
             })
         }));
 
-        // Connection state → emit disconnect when terminal state reached
+        // Connection state → ICE restart on `disconnected`, emit disconnect
+        // once a terminal state is reached
         let app_state = app.clone();
         let pid_state = peer_id.clone();
-        let being_replaced_ref = being_replaced.clone();
+        let conn_state = conn.clone();
+        let pc_state = Arc::downgrade(&pc);
         pc.on_peer_connection_state_change(Box::new(move |s| {
             let app2 = app_state.clone();
             let pid2 = pid_state.clone();
-            let being_replaced2 = being_replaced_ref.clone();
+            let conn2 = conn_state.clone();
+            let pc2 = pc_state.clone();
             Box::pin(async move {
                 log::debug!("[webrtc] peer state {s:?} for {pid2}");
-                if matches!(
-                    s,
-                    RTCPeerConnectionState::Failed
-                        | RTCPeerConnectionState::Closed
-                ) {
-                    // Skip emitting disconnect if this entry has been superseded by a
-                    // newer connection — otherwise the new peer entry gets destroyed.
-                    if !being_replaced2.load(Ordering::Acquire) {
-                        let _ = app2.emit("webrtc_disconnected", DisconnectedEvent { user_id: pid2 });
+                match s {
+                    RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed => {
+                        // Skip if superseded by a newer connection (otherwise the
+                        // new peer entry gets destroyed) or already reported.
+                        if conn2.retire() {
+                            let _ = app2.emit("webrtc_disconnected", DisconnectedEvent { user_id: pid2 });
+                        }
                     }
+                    RTCPeerConnectionState::Disconnected if offerer => {
+                        Self::spawn_ice_restart(pc2, pid2, conn2, app2);
+                    }
+                    _ => {}
                 }
             })
         }));
@@ -520,19 +617,19 @@ impl WebRTCManager {
         // Callee side: remote peer opened a data channel for us
         let app_dc = app.clone();
         let pid_dc = peer_id.clone();
-        let dc_slot2 = dc_slot.clone();
+        let conn_dc = conn.clone();
         let pc_dc = Arc::downgrade(&pc);
         let media_dc = media_manager.clone();
         let manager_dc = manager.clone();
         pc.on_data_channel(Box::new(move |d| {
             let app2 = app_dc.clone();
             let pid2 = pid_dc.clone();
-            let slot = dc_slot2.clone();
+            let conn2 = conn_dc.clone();
             let pc2 = pc_dc.clone();
             let media2 = media_dc.clone();
             let manager2 = manager_dc.clone();
             Box::pin(async move {
-                Self::wire_data_channel(d, pid2, slot, pc2, app2, media2, manager2);
+                Self::wire_data_channel(d, pid2, conn2, pc2, app2, media2, manager2);
             })
         }));
 
@@ -674,12 +771,60 @@ impl WebRTCManager {
     fn wire_data_channel(
         dc: Arc<RTCDataChannel>,
         peer_id: String,
-        slot: Arc<Mutex<Option<Arc<RTCDataChannel>>>>,
+        conn: ConnState,
         pc: std::sync::Weak<RTCPeerConnection>,
         app: SharedSink,
         media_manager: Arc<MediaManager>,
         manager: std::sync::Weak<Self>,
     ) {
+        let slot = conn.dc.clone();
+
+        // The channel closed (the remote closed it, or its SCTP association
+        // ended) while it was the peer's current one. The PC can stay
+        // `Connected` after that, so without this the dead channel stays in
+        // the slot: `get_connected_peers` keeps listing the peer and nothing
+        // reports the loss. A replaced connection clears its slot before it
+        // closes, so this never fires for a channel that was swapped out.
+        let dc_close = Arc::downgrade(&dc);
+        let pid_close = peer_id.clone();
+        let app_close = app.clone();
+        let conn_close = conn.clone();
+        let pc_close = pc.clone();
+        let manager_close = manager.clone();
+        dc.on_close(Box::new(move || {
+            let dc2 = dc_close.clone();
+            let pid2 = pid_close.clone();
+            let app2 = app_close.clone();
+            let conn2 = conn_close.clone();
+            let pc2 = pc_close.clone();
+            let manager2 = manager_close.clone();
+            Box::pin(async move {
+                {
+                    let mut current = conn2.dc.lock().await;
+                    let is_current = current
+                        .as_ref()
+                        .is_some_and(|cur| std::ptr::eq(Arc::as_ptr(cur), dc2.as_ptr()));
+                    if !is_current {
+                        return;
+                    }
+                    *current = None;
+                }
+                if !conn2.retire() {
+                    return;
+                }
+                log::info!("[webrtc] data channel to {pid2} closed — disconnecting");
+                if let Some(mgr) = manager2.upgrade() {
+                    mgr.remove_entry_if_current(&pid2, &conn2.dc).await;
+                }
+                let _ = app2.emit("webrtc_disconnected", DisconnectedEvent { user_id: pid2 });
+                if let Some(pc) = pc2.upgrade() {
+                    tokio::spawn(async move {
+                        let _ = pc.close().await;
+                    });
+                }
+            })
+        }));
+
         let slot_open = slot.clone();
         let dc_open = dc.clone();
         let pid_open = peer_id.clone();
@@ -793,6 +938,113 @@ impl WebRTCManager {
         });
     }
 
+    /// Mark `peer_id`'s current entry (if any) as replaced and close its PC, so that:
+    ///   a) its teardown (PC `Closed`, data channel `on_close`) doesn't emit
+    ///      `webrtc_disconnected` for the new connection taking its place
+    ///   b) its data channel never opens and never fires a spurious
+    ///      `webrtc_connected` (which would cause waitForPeer to resolve while
+    ///      sendToPeer still uses the new PC whose DC slot is still None,
+    ///      silently dropping the first message).
+    async fn retire_existing_entry(&self, peer_id: &str) {
+        let old = {
+            let peers = self.peers.lock().await;
+            peers.get(peer_id).map(|old| {
+                old.conn.being_replaced.store(true, Ordering::Release);
+                (old.pc.clone(), old.conn.dc.clone())
+            })
+        };
+        if let Some((old_pc, old_dc_slot)) = old {
+            tokio::spawn(async move {
+                *old_dc_slot.lock().await = None;
+                let _ = old_pc.close().await;
+            });
+        }
+    }
+
+    /// Remove `peer_id`'s entry if it is still the connection that owns `dc_slot`
+    /// (a newer connection may have replaced it meanwhile).
+    async fn remove_entry_if_current(&self, peer_id: &str, dc_slot: &DcSlot) {
+        let mut peers = self.peers.lock().await;
+        if peers.get(peer_id).is_some_and(|e| Arc::ptr_eq(&e.conn.dc, dc_slot)) {
+            peers.remove(peer_id);
+        }
+    }
+
+    // ── Internal: ICE restart (plan step 4) ────────────────────────────────
+
+    /// Start the ICE restart loop for an established connection whose ICE
+    /// went `disconnected` (see `ICE_RESTART_GRACE`). At most one loop runs per
+    /// connection; it stops once ICE is back, the PC fails or closes, or the
+    /// connection is replaced.
+    fn spawn_ice_restart(
+        pc: std::sync::Weak<RTCPeerConnection>,
+        peer_id: String,
+        conn: ConnState,
+        app: SharedSink,
+    ) {
+        if conn.restarting.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        tokio::spawn(async move {
+            tokio::time::sleep(ICE_RESTART_GRACE).await;
+            for (i, pause) in ICE_RESTART_BACKOFF.iter().enumerate() {
+                let Some(pc) = pc.upgrade() else { break };
+                if !Self::wants_ice_restart(&pc, &conn).await {
+                    break;
+                }
+                let attempt = i + 1;
+                log::info!("[webrtc] ICE to {peer_id} disconnected — ICE restart, attempt {attempt}");
+                let _ = app.emit("webrtc_ice_restart", IceRestartEvent { user_id: peer_id.clone(), attempt });
+                if let Err(e) = Self::send_ice_restart_offer(&pc, &peer_id, &conn, &app).await {
+                    log::warn!("[webrtc] ICE restart offer to {peer_id} failed: {e}");
+                }
+                drop(pc);
+                tokio::time::sleep(*pause).await;
+            }
+            conn.restarting.store(false, Ordering::Release);
+        });
+    }
+
+    /// True while an ICE restart can still help this connection: it was
+    /// established (its data channel opened), is still current, and its PC
+    /// is `disconnected` (not recovered, and not yet failed or closed).
+    async fn wants_ice_restart(pc: &RTCPeerConnection, conn: &ConnState) -> bool {
+        !conn.being_replaced.load(Ordering::Acquire)
+            && pc.connection_state() == RTCPeerConnectionState::Disconnected
+            && conn.dc.lock().await.is_some()
+    }
+
+    /// Re-offer on the same PC with new ICE credentials. Local candidates
+    /// gathered meanwhile are held until the offer has been emitted, and
+    /// remote candidates are queued until the answer is applied.
+    async fn send_ice_restart_offer(
+        pc: &RTCPeerConnection,
+        peer_id: &str,
+        conn: &ConnState,
+        app: &SharedSink,
+    ) -> Result<(), String> {
+        let sig_state = pc.signaling_state();
+        if !matches!(sig_state, RTCSignalingState::Stable | RTCSignalingState::HaveLocalOffer) {
+            return Err(format!("signaling state {sig_state:?}"));
+        }
+        if let Ok(mut hold) = conn.ice_hold.lock() {
+            *hold = Some(Vec::new());
+        }
+        let result = async {
+            let options = RTCOfferOptions { ice_restart: true, ..Default::default() };
+            let offer = pc.create_offer(Some(options)).await.map_err(|e| e.to_string())?;
+            pc.set_local_description(offer.clone()).await.map_err(|e| e.to_string())?;
+            conn.remote_desc_ready.store(false, Ordering::Release);
+            app.emit("webrtc_offer", OfferEvent { to: peer_id.to_string(), sdp: offer.sdp, relay_only: false })
+        }
+        .await;
+        let held = conn.ice_hold.lock().ok().and_then(|mut hold| hold.take()).unwrap_or_default();
+        for event in held {
+            let _ = app.emit("webrtc_ice", event);
+        }
+        result
+    }
+
     // ── Public API ──────────────────────────────────────────────────────────
 
     // ── Internal: drain ICE queue into a peer connection ──────────────────────
@@ -834,38 +1086,17 @@ impl WebRTCManager {
     ) -> Result<(), String> {
         log::debug!("[webrtc] create_offer → {peer_id} (relay_only={relay_only})");
         let pc = self.build_pc(relay_only).await?;
-        let dc_slot: Arc<Mutex<Option<Arc<RTCDataChannel>>>> = Arc::new(Mutex::new(None));
-        let remote_desc_ready = Arc::new(AtomicBool::new(false));
-        let being_replaced = Arc::new(AtomicBool::new(false));
+        let conn = ConnState::new();
+        self.retire_existing_entry(peer_id).await;
 
-        // Mark any existing entry as being_replaced and close its PC so that:
-        //   a) its on_peer_connection_state_change(Closed) doesn't emit webrtc_disconnected
-        //   b) its data channel never opens and never fires a spurious webrtc_connected
-        //      (which would cause waitForPeer to resolve while sendToPeer still uses this
-        //       new PC whose DC slot is still None, silently dropping the first message).
-        let old_pc_to_close: Option<(Arc<RTCPeerConnection>, Arc<Mutex<Option<Arc<RTCDataChannel>>>>)> = {
-            let peers = self.peers.lock().await;
-            peers.get(peer_id).map(|old| {
-                old.being_replaced.store(true, Ordering::Release);
-                (old.pc.clone(), old.dc.clone())
-            })
-        };
-        if let Some((old_pc, old_dc_slot)) = old_pc_to_close {
-            // Clear the old DC slot to prevent its on_open from firing webrtc_connected
-            tokio::spawn(async move {
-                *old_dc_slot.lock().await = None;
-                let _ = old_pc.close().await;
-            });
-        }
-
-        Self::wire_callbacks(pc.clone(), peer_id.to_string(), dc_slot.clone(), being_replaced.clone(), media_manager.clone(), app.clone(), Arc::downgrade(self));
+        Self::wire_callbacks(pc.clone(), peer_id.to_string(), conn.clone(), true, media_manager.clone(), app.clone(), Arc::downgrade(self));
 
         // Caller creates the data channel; callee receives it via on_data_channel
         let dc = pc
             .create_data_channel("hexfield", None)
             .await
             .map_err(|e| e.to_string())?;
-        Self::wire_data_channel(dc, peer_id.to_string(), dc_slot.clone(), Arc::downgrade(&pc), app.clone(), media_manager.clone(), Arc::downgrade(self));
+        Self::wire_data_channel(dc, peer_id.to_string(), conn.clone(), Arc::downgrade(&pc), app.clone(), media_manager.clone(), Arc::downgrade(self));
 
         let offer = pc.create_offer(None).await.map_err(|e| e.to_string())?;
         pc.set_local_description(offer.clone())
@@ -873,22 +1104,11 @@ impl WebRTCManager {
             .map_err(|e| e.to_string())?;
 
         if self.wants_relay_retry(relay_only) {
-            self.schedule_relay_retry(peer_id, dc_slot.clone(), media_manager, app);
+            self.schedule_relay_retry(peer_id, conn.dc.clone(), media_manager, app);
         }
 
         // remote_desc_ready stays false until handle_answer sets the remote description.
-        self.peers.lock().await.insert(
-            peer_id.to_string(),
-            PeerEntry {
-                pc,
-                dc: dc_slot,
-                remote_desc_ready,
-                being_replaced,
-                audio_track: Arc::new(Mutex::new(None)),
-                video_track: Arc::new(Mutex::new(None)),
-                video_quality_tier: Arc::new(Mutex::new(VideoQualityTier::default())),
-            },
-        );
+        self.peers.lock().await.insert(peer_id.to_string(), PeerEntry::new(pc, &conn));
 
         app.emit(
             "webrtc_offer",
@@ -920,7 +1140,7 @@ impl WebRTCManager {
             let still_waiting = {
                 let peers = mgr.peers.lock().await;
                 match peers.get(&peer) {
-                    Some(entry) if Arc::ptr_eq(&entry.dc, &dc_slot) => entry.dc.lock().await.is_none(),
+                    Some(entry) if Arc::ptr_eq(&entry.conn.dc, &dc_slot) => entry.conn.dc.lock().await.is_none(),
                     _ => false, // replaced or closed meanwhile
                 }
             };
@@ -947,16 +1167,18 @@ impl WebRTCManager {
     ) -> Result<(), String> {
         log::debug!("[webrtc] handle_offer from {from}");
 
-        // Check if this is a renegotiation (existing peer with a Connected PC).
-        // Renegotiation offers (e.g. adding audio/video tracks) must be applied to the
-        // EXISTING PeerConnection to preserve the data channel. Creating a new PC would
-        // destroy the data channel and break the connection.
+        // An offer from the remote's *current* PC (same DTLS fingerprint) is a
+        // renegotiation — adding audio/video tracks, or an ICE restart after a
+        // network change — and must be applied to the EXISTING PeerConnection to
+        // keep the data channel. That holds while ICE is disconnected or even
+        // failed: the restart is what brings it back. An offer with a new
+        // fingerprint comes from a new remote PC and needs a new PC here.
         let existing = {
             let peers = self.peers.lock().await;
             peers.get(from).map(|entry| {
                 (
                     entry.pc.clone(),
-                    entry.remote_desc_ready.clone(),
+                    entry.conn.remote_desc_ready.clone(),
                     entry.pc.connection_state(),
                 )
             })
@@ -965,105 +1187,28 @@ impl WebRTCManager {
         if let Some((pc, remote_desc_ready, state)) = existing {
             let current_remote_sdp = pc.remote_description().await.map(|d| d.sdp);
             let new_session = is_new_remote_session(current_remote_sdp.as_deref(), &sdp);
-            if state == RTCPeerConnectionState::Connected && new_session {
+            if new_session && state == RTCPeerConnectionState::Connected {
                 log::info!("[webrtc] offer from {from} has a new DTLS fingerprint — new remote session, replacing the Connected PC");
             }
-            if state == RTCPeerConnectionState::Connected && !new_session {
-                log::debug!("[webrtc] renegotiation offer from {from} — reusing existing PC");
-
-                // Handle "glare" — both sides sent offers simultaneously.
-                // Use polite-peer pattern: lower user ID yields (rolls back).
-                let sig_state = pc.signaling_state();
-                if sig_state == RTCSignalingState::HaveLocalOffer {
-                    let local_id = self.local_user_id.lock().unwrap().clone();
-                    if local_id < from.to_string() {
-                        // We're the polite peer — roll back our offer and accept theirs
-                        log::info!("[webrtc] glare with {from}: we are polite, rolling back");
-                        let mut rollback: RTCSessionDescription = Default::default();
-                        rollback.sdp_type = RTCSdpType::Rollback;
-                        pc.set_local_description(rollback)
-                            .await
-                            .map_err(|e| format!("rollback local desc for {from}: {e}"))?;
-                    } else {
-                        // We're the impolite peer — ignore their offer
-                        log::info!("[webrtc] glare with {from}: we are impolite, ignoring offer");
-                        return Ok(());
-                    }
-                } else if sig_state != RTCSignalingState::Stable {
-                    // PC is in some other non-stable state (e.g. HaveRemoteOffer from
-                    // a previous offer still being processed). Skip this offer.
-                    log::warn!("[webrtc] renegotiation from {from} skipped — signaling state {sig_state:?}");
-                    return Ok(());
-                }
-
-                let offer = RTCSessionDescription::offer(sdp).map_err(|e| e.to_string())?;
-                pc.set_remote_description(offer)
-                    .await
-                    .map_err(|e| e.to_string())?;
-
-                remote_desc_ready.store(true, Ordering::Release);
-                self.drain_ice_queue(from, &pc).await;
-
-                let answer = pc.create_answer(None).await.map_err(|e| e.to_string())?;
-                pc.set_local_description(answer.clone())
-                    .await
-                    .map_err(|e| e.to_string())?;
-
-                app.emit(
-                    "webrtc_answer",
-                    AnswerEvent {
-                        to: from.to_string(),
-                        sdp: answer.sdp,
-                    },
-                )
-                .map_err(|e| e.to_string())?;
-
-                return Ok(());
+            if !new_session && state != RTCPeerConnectionState::Closed {
+                log::debug!("[webrtc] renegotiation offer from {from} ({state:?}) — reusing existing PC");
+                return self.apply_renegotiation_offer(&pc, &remote_desc_ready, from, sdp, app).await;
             }
-            // PC exists but is not Connected (Failed/Closed/Connecting) — treat as
-            // a fresh connection attempt and replace the old PC below.
-            log::debug!("[webrtc] replacing non-Connected PC ({state:?}) for {from}");
+            // New remote session, or our PC is closed — replace the old PC below.
+            log::debug!("[webrtc] replacing PC ({state:?}, new session: {new_session}) for {from}");
         }
 
         // Initial offer (or replacing a dead PC) — create a new PeerConnection
         let pc = self.build_pc(relay_only).await?;
-        let dc_slot: Arc<Mutex<Option<Arc<RTCDataChannel>>>> = Arc::new(Mutex::new(None));
-        let remote_desc_ready = Arc::new(AtomicBool::new(false));
-        let being_replaced = Arc::new(AtomicBool::new(false));
+        let conn = ConnState::new();
+        self.retire_existing_entry(from).await;
 
-        // Mark any existing entry as being_replaced and close its PC (prevents stale
-        // webrtc_connected / webrtc_disconnected events from the old PC).
-        let old_pc_to_close: Option<(Arc<RTCPeerConnection>, Arc<Mutex<Option<Arc<RTCDataChannel>>>>)> = {
-            let peers = self.peers.lock().await;
-            peers.get(from).map(|old| {
-                old.being_replaced.store(true, Ordering::Release);
-                (old.pc.clone(), old.dc.clone())
-            })
-        };
-        if let Some((old_pc, old_dc_slot)) = old_pc_to_close {
-            tokio::spawn(async move {
-                *old_dc_slot.lock().await = None;
-                let _ = old_pc.close().await;
-            });
-        }
-
-        Self::wire_callbacks(pc.clone(), from.to_string(), dc_slot.clone(), being_replaced.clone(), media_manager.clone(), app.clone(), Arc::downgrade(self));
+        Self::wire_callbacks(pc.clone(), from.to_string(), conn.clone(), false, media_manager.clone(), app.clone(), Arc::downgrade(self));
 
         // Insert the peer entry early so add_ice_candidate buffers rather than
         // errors with "no peer entry".  remote_desc_ready stays false until
         // set_remote_description completes, so candidates go to ice_queue.
-        self.peers.lock().await.insert(
-            from.to_string(),
-            PeerEntry {
-                pc: pc.clone(),
-                dc: dc_slot,
-                remote_desc_ready: remote_desc_ready.clone(),
-                being_replaced,
-                audio_track: Arc::new(Mutex::new(None)),
-                video_track: Arc::new(Mutex::new(None)),
-                video_quality_tier: Arc::new(Mutex::new(VideoQualityTier::default())),
-            },
-        );
+        self.peers.lock().await.insert(from.to_string(), PeerEntry::new(pc.clone(), &conn));
 
         let offer = RTCSessionDescription::offer(sdp).map_err(|e| e.to_string())?;
         pc.set_remote_description(offer)
@@ -1071,7 +1216,7 @@ impl WebRTCManager {
             .map_err(|e| e.to_string())?;
 
         // Remote description is set — flip the flag and drain any buffered candidates.
-        remote_desc_ready.store(true, Ordering::Release);
+        conn.remote_desc_ready.store(true, Ordering::Release);
         self.drain_ice_queue(from, &pc).await;
 
         let answer = pc.create_answer(None).await.map_err(|e| e.to_string())?;
@@ -1089,15 +1234,91 @@ impl WebRTCManager {
         .map_err(|e| e.to_string())
     }
 
+    /// Apply a renegotiation offer (tracks, ICE restart) to the existing PC and answer it.
+    async fn apply_renegotiation_offer(
+        &self,
+        pc: &Arc<RTCPeerConnection>,
+        remote_desc_ready: &AtomicBool,
+        from: &str,
+        sdp: String,
+        app: &SharedSink,
+    ) -> Result<(), String> {
+        // Handle "glare" — both sides sent offers simultaneously.
+        // Use polite-peer pattern: lower user ID yields (rolls back).
+        let sig_state = pc.signaling_state();
+        if sig_state == RTCSignalingState::HaveLocalOffer {
+            let local_id = self.local_user_id.lock().unwrap().clone();
+            if local_id < from.to_string() {
+                // We're the polite peer — roll back our offer and accept theirs
+                log::info!("[webrtc] glare with {from}: we are polite, rolling back");
+                let mut rollback: RTCSessionDescription = Default::default();
+                rollback.sdp_type = RTCSdpType::Rollback;
+                pc.set_local_description(rollback)
+                    .await
+                    .map_err(|e| format!("rollback local desc for {from}: {e}"))?;
+            } else {
+                // We're the impolite peer — ignore their offer
+                log::info!("[webrtc] glare with {from}: we are impolite, ignoring offer");
+                return Ok(());
+            }
+        } else if sig_state != RTCSignalingState::Stable {
+            // PC is in some other non-stable state (e.g. HaveRemoteOffer from
+            // a previous offer still being processed). Skip this offer.
+            log::warn!("[webrtc] renegotiation from {from} skipped — signaling state {sig_state:?}");
+            return Ok(());
+        }
+
+        // An ICE restart offer brings new remote credentials, and candidates
+        // for them can race this call (the frontend invokes concurrently):
+        // queue them until the new description is in place.
+        remote_desc_ready.store(false, Ordering::Release);
+        let offer = RTCSessionDescription::offer(sdp).map_err(|e| e.to_string())?;
+        let applied = pc.set_remote_description(offer).await.map_err(|e| e.to_string());
+        remote_desc_ready.store(true, Ordering::Release);
+        self.drain_ice_queue(from, pc).await;
+        applied?;
+
+        let answer = pc.create_answer(None).await.map_err(|e| e.to_string())?;
+        pc.set_local_description(answer.clone())
+            .await
+            .map_err(|e| e.to_string())?;
+
+        app.emit(
+            "webrtc_answer",
+            AnswerEvent {
+                to: from.to_string(),
+                sdp: answer.sdp,
+            },
+        )
+        .map_err(|e| e.to_string())
+    }
+
     /// Caller side: receive answer from callee.
-    pub async fn handle_answer(&self, from: &str, sdp: String) -> Result<(), String> {
+    ///
+    /// When the answer comes from a *new* remote PC (DTLS fingerprint differs
+    /// from the remote description already applied), the remote restarted and
+    /// answered our renegotiation or ICE restart offer with a fresh PC. That
+    /// answer cannot be applied to our PC — its DTLS and SCTP state belong to
+    /// the remote's old PC — so start over with a fresh offer instead.
+    pub async fn handle_answer(
+        self: &Arc<Self>,
+        from: &str,
+        sdp: String,
+        media_manager: &Arc<MediaManager>,
+        app: &SharedSink,
+    ) -> Result<(), String> {
         let (pc, remote_desc_ready) = {
             let peers = self.peers.lock().await;
             let entry = peers
                 .get(from)
                 .ok_or_else(|| format!("no peer entry for {from}"))?;
-            (entry.pc.clone(), entry.remote_desc_ready.clone())
+            (entry.pc.clone(), entry.conn.remote_desc_ready.clone())
         };
+        let current_remote_sdp = pc.remote_description().await.map(|d| d.sdp);
+        if current_remote_sdp.is_some() && is_new_remote_session(current_remote_sdp.as_deref(), &sdp) {
+            log::info!("[webrtc] answer from {from} comes from a new remote PC — re-offering on a fresh PC");
+            return Box::pin(self.start_offer(from, media_manager, app, false)).await;
+        }
         let answer = RTCSessionDescription::answer(sdp).map_err(|e| e.to_string())?;
         pc.set_remote_description(answer)
             .await
@@ -1162,44 +1383,18 @@ impl WebRTCManager {
     ) -> Result<String, String> {
         log::debug!("[webrtc] accept_offer_code from {from}");
         let pc = self.build_pc(false).await?;
-        let dc_slot: Arc<Mutex<Option<Arc<RTCDataChannel>>>> = Arc::new(Mutex::new(None));
-        let remote_desc_ready = Arc::new(AtomicBool::new(false));
-        let being_replaced = Arc::new(AtomicBool::new(false));
+        let conn = ConnState::new();
+        self.retire_existing_entry(from).await;
 
-        let old_pc_to_close: Option<(Arc<RTCPeerConnection>, Arc<Mutex<Option<Arc<RTCDataChannel>>>>)> = {
-            let peers = self.peers.lock().await;
-            peers.get(from).map(|old| {
-                old.being_replaced.store(true, Ordering::Release);
-                (old.pc.clone(), old.dc.clone())
-            })
-        };
-        if let Some((old_pc, old_dc_slot)) = old_pc_to_close {
-            tokio::spawn(async move {
-                *old_dc_slot.lock().await = None;
-                let _ = old_pc.close().await;
-            });
-        }
+        Self::wire_callbacks(pc.clone(), from.to_string(), conn.clone(), false, media_manager.clone(), app.clone(), Arc::downgrade(self));
 
-        Self::wire_callbacks(pc.clone(), from.to_string(), dc_slot.clone(), being_replaced.clone(), media_manager.clone(), app.clone(), Arc::downgrade(self));
-
-        self.peers.lock().await.insert(
-            from.to_string(),
-            PeerEntry {
-                pc: pc.clone(),
-                dc: dc_slot,
-                remote_desc_ready: remote_desc_ready.clone(),
-                being_replaced,
-                audio_track: Arc::new(Mutex::new(None)),
-                video_track: Arc::new(Mutex::new(None)),
-                video_quality_tier: Arc::new(Mutex::new(VideoQualityTier::default())),
-            },
-        );
+        self.peers.lock().await.insert(from.to_string(), PeerEntry::new(pc.clone(), &conn));
 
         let offer = RTCSessionDescription::offer(sdp).map_err(|e| e.to_string())?;
         pc.set_remote_description(offer)
             .await
             .map_err(|e| e.to_string())?;
-        remote_desc_ready.store(true, Ordering::Release);
+        conn.remote_desc_ready.store(true, Ordering::Release);
         self.drain_ice_queue(from, &pc).await;
 
         let answer = pc.create_answer(None).await.map_err(|e| e.to_string())?;
@@ -1235,25 +1430,12 @@ impl WebRTCManager {
             .remove(session_id)
             .ok_or_else(|| "no pending offer for this session (expired or already used)".to_string())?;
 
-        let dc_slot: Arc<Mutex<Option<Arc<RTCDataChannel>>>> = Arc::new(Mutex::new(None));
-        let being_replaced = Arc::new(AtomicBool::new(false));
+        let conn = ConnState::new();
+        conn.remote_desc_ready.store(true, Ordering::Release);
+        self.retire_existing_entry(remote_user_id).await;
 
-        let old_pc_to_close: Option<(Arc<RTCPeerConnection>, Arc<Mutex<Option<Arc<RTCDataChannel>>>>)> = {
-            let peers = self.peers.lock().await;
-            peers.get(remote_user_id).map(|old| {
-                old.being_replaced.store(true, Ordering::Release);
-                (old.pc.clone(), old.dc.clone())
-            })
-        };
-        if let Some((old_pc, old_dc_slot)) = old_pc_to_close {
-            tokio::spawn(async move {
-                *old_dc_slot.lock().await = None;
-                let _ = old_pc.close().await;
-            });
-        }
-
-        Self::wire_callbacks(pc.clone(), remote_user_id.to_string(), dc_slot.clone(), being_replaced.clone(), media_manager.clone(), app.clone(), Arc::downgrade(self));
-        Self::wire_data_channel(dc, remote_user_id.to_string(), dc_slot.clone(), Arc::downgrade(&pc), app.clone(), media_manager.clone(), Arc::downgrade(self));
+        Self::wire_callbacks(pc.clone(), remote_user_id.to_string(), conn.clone(), true, media_manager.clone(), app.clone(), Arc::downgrade(self));
+        Self::wire_data_channel(dc, remote_user_id.to_string(), conn.clone(), Arc::downgrade(&pc), app.clone(), media_manager.clone(), Arc::downgrade(self));
 
         let answer = RTCSessionDescription::answer(sdp).map_err(|e| e.to_string())?;
         pc.set_remote_description(answer)
@@ -1262,18 +1444,7 @@ impl WebRTCManager {
 
         self.drain_ice_queue(remote_user_id, &pc).await;
 
-        self.peers.lock().await.insert(
-            remote_user_id.to_string(),
-            PeerEntry {
-                pc,
-                dc: dc_slot,
-                remote_desc_ready: Arc::new(AtomicBool::new(true)),
-                being_replaced,
-                audio_track: Arc::new(Mutex::new(None)),
-                video_track: Arc::new(Mutex::new(None)),
-                video_quality_tier: Arc::new(Mutex::new(VideoQualityTier::default())),
-            },
-        );
+        self.peers.lock().await.insert(remote_user_id.to_string(), PeerEntry::new(pc, &conn));
         Ok(())
     }
 
@@ -1298,7 +1469,7 @@ impl WebRTCManager {
             let peers = self.peers.lock().await;
             peers
                 .get(from)
-                .filter(|e| e.remote_desc_ready.load(Ordering::Acquire))
+                .filter(|e| e.conn.remote_desc_ready.load(Ordering::Acquire))
                 .map(|e| e.pc.clone())
         };
 
@@ -1326,7 +1497,7 @@ impl WebRTCManager {
             Some(e) => e,
             None => return Ok(false),
         };
-        let dc_guard = entry.dc.lock().await;
+        let dc_guard = entry.conn.dc.lock().await;
         let dc = match dc_guard.as_ref() {
             Some(d) => d.clone(),
             None => return Ok(false),
@@ -1392,7 +1563,7 @@ impl WebRTCManager {
         let peers = self.peers.lock().await;
         let mut out = vec![];
         for (id, entry) in peers.iter() {
-            if entry.dc.lock().await.is_some() {
+            if entry.conn.dc.lock().await.is_some() {
                 out.push(id.clone());
             }
         }
@@ -1761,7 +1932,6 @@ mod tests {
     }
     use super::*;
     use serde_json::Value;
-    use webrtc::peer_connection::offer_answer_options::RTCOfferOptions;
     use std::time::Duration;
     use tokio::sync::mpsc::UnboundedSender;
 
@@ -1778,6 +1948,8 @@ mod tests {
     /// immediately (host candidates only, no STUN round trip to wait on),
     /// which keeps these tests fast and independent of real network access.
     fn test_manager() -> Arc<WebRTCManager> {
+        // DTLS needs the process-level crypto provider, as lib.rs installs it.
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let mgr = Arc::new(WebRTCManager::new());
         mgr.set_ice_servers(vec![]);
         mgr
@@ -1923,5 +2095,214 @@ m=application 9
 
         let _ = first.close().await;
         let _ = second.close().await;
+    }
+
+    // ── Two managers wired together in-process (trickle signaling) ─────────
+
+    type Events = tokio::sync::mpsc::UnboundedReceiver<(String, Value)>;
+
+    /// Route one side's signaling events into the other manager, as
+    /// networkStore does over the signal transport, and forward every other
+    /// event to the returned receiver for the test to inspect.
+    fn pump(
+        mut rx: Events,
+        from: &'static str,
+        target: Arc<WebRTCManager>,
+        target_sink: SharedSink,
+        media: Arc<MediaManager>,
+    ) -> Events {
+        let (tx, rest) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some((name, p)) = rx.recv().await {
+                let s = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+                let r = match name.as_str() {
+                    "webrtc_offer" => target.handle_offer(from, s("sdp"), false, &media, &target_sink).await,
+                    "webrtc_answer" => target.handle_answer(from, s("sdp"), &media, &target_sink).await,
+                    "webrtc_ice" => {
+                        let init = RTCIceCandidateInit {
+                            candidate: s("candidate"),
+                            sdp_mid: p.get("sdpMid").and_then(Value::as_str).map(str::to_string),
+                            sdp_mline_index: p.get("sdpMlineIndex").and_then(Value::as_u64).map(|i| i as u16),
+                            username_fragment: None,
+                        };
+                        target.add_ice_candidate(from, init).await
+                    }
+                    _ => {
+                        let _ = tx.send((name, p));
+                        Ok(())
+                    }
+                };
+                if let Err(e) = r {
+                    log::warn!("[test pump] {from}: {e}");
+                }
+            }
+        });
+        rest
+    }
+
+    struct Pair {
+        alice: Arc<WebRTCManager>,
+        bob: Arc<WebRTCManager>,
+        alice_sink: SharedSink,
+        media: Arc<MediaManager>,
+        /// Non-signaling events emitted by alice's / bob's manager.
+        alice_events: Events,
+        bob_events: Events,
+    }
+
+    /// Wait for the next event called `name`, skipping others.
+    async fn next_named(events: &mut Events, name: &str, within: Duration) -> Option<Value> {
+        let deadline = tokio::time::Instant::now() + within;
+        loop {
+            match tokio::time::timeout_at(deadline, events.recv()).await {
+                Ok(Some((n, p))) if n == name => return Some(p),
+                Ok(Some(_)) => {}
+                _ => return None,
+            }
+        }
+    }
+
+    /// Alice (the offerer) connected to bob; both data channels open.
+    async fn connected_pair() -> Pair {
+        let alice = test_manager();
+        alice.set_local_user_id("alice".into());
+        let bob = test_manager();
+        bob.set_local_user_id("bob".into());
+        let media = Arc::new(MediaManager::new());
+        let (alice_tx, alice_rx) = tokio::sync::mpsc::unbounded_channel::<(String, Value)>();
+        let (bob_tx, bob_rx) = tokio::sync::mpsc::unbounded_channel::<(String, Value)>();
+        let alice_sink: SharedSink = Arc::new(alice_tx);
+        let bob_sink: SharedSink = Arc::new(bob_tx);
+        let alice_events = pump(alice_rx, "alice", bob.clone(), bob_sink.clone(), media.clone());
+        let bob_events = pump(bob_rx, "bob", alice.clone(), alice_sink.clone(), media.clone());
+        let mut pair = Pair { alice, bob, alice_sink, media, alice_events, bob_events };
+        with_timeout(pair.alice.create_offer("bob", &pair.media, &pair.alice_sink)).await.unwrap();
+        assert!(next_named(&mut pair.alice_events, "webrtc_connected", Duration::from_secs(15)).await.is_some());
+        assert!(next_named(&mut pair.bob_events, "webrtc_connected", Duration::from_secs(15)).await.is_some());
+        pair
+    }
+
+    async fn entry_parts(mgr: &WebRTCManager, peer: &str) -> (Arc<RTCPeerConnection>, ConnState) {
+        let peers = mgr.peers.lock().await;
+        let e = peers.get(peer).expect("peer entry");
+        (e.pc.clone(), e.conn.clone())
+    }
+
+    /// The remote closed the data channel (its SCTP side went away) while the
+    /// PC stays up: the peer must be reported gone, not kept as connected.
+    #[tokio::test]
+    async fn a_closed_data_channel_disconnects_the_peer() {
+        let mut pair = connected_pair().await;
+        let (bob_pc, bob_conn) = entry_parts(&pair.bob, "alice").await;
+        let bob_dc = bob_conn.dc.lock().await.clone().expect("bob's data channel");
+        bob_dc.close().await.unwrap();
+
+        let gone = next_named(&mut pair.alice_events, "webrtc_disconnected", Duration::from_secs(10)).await;
+        assert_eq!(gone.expect("alice reports bob gone")["userId"], "bob");
+        assert!(pair.alice.get_connected_peers().await.is_empty());
+        assert!(!pair.alice.peers.lock().await.contains_key("bob"), "the dead entry is removed");
+        // Reported once, even though the PC closes afterwards too.
+        assert!(next_named(&mut pair.alice_events, "webrtc_disconnected", Duration::from_secs(2)).await.is_none());
+        let _ = bob_pc.close().await;
+    }
+
+    /// A connection that is replaced (new offer, relay retry, stall recovery)
+    /// must stay silent while it tears down, or the new connection is destroyed.
+    #[tokio::test]
+    async fn a_replaced_connection_reports_nothing() {
+        let mut pair = connected_pair().await;
+        pair.alice.retire_existing_entry("bob").await;
+        assert!(next_named(&mut pair.alice_events, "webrtc_disconnected", Duration::from_secs(3)).await.is_none());
+    }
+
+    /// `close_peer` (kick, ban) still reports the peer gone — exactly once.
+    #[tokio::test]
+    async fn close_peer_reports_the_disconnect_once() {
+        let mut pair = connected_pair().await;
+        pair.alice.close_peer("bob").await.unwrap();
+        assert!(next_named(&mut pair.alice_events, "webrtc_disconnected", Duration::from_secs(5)).await.is_some());
+        assert!(next_named(&mut pair.alice_events, "webrtc_disconnected", Duration::from_secs(2)).await.is_none());
+    }
+
+    fn ice_ufrag(sdp: &str) -> Option<String> {
+        sdp.lines().find_map(|l| l.trim_end().strip_prefix("a=ice-ufrag:")).map(str::to_string)
+    }
+
+    /// An ICE restart renegotiates on the same PCs: new ICE credentials, the
+    /// same data channel, no disconnect, and data still flows.
+    #[tokio::test]
+    async fn ice_restart_keeps_the_data_channel() {
+        let mut pair = connected_pair().await;
+        let (alice_pc, alice_conn) = entry_parts(&pair.alice, "bob").await;
+        let (bob_pc, bob_conn) = entry_parts(&pair.bob, "alice").await;
+        let alice_dc = alice_conn.dc.lock().await.clone().unwrap();
+        let ufrag_before = ice_ufrag(&alice_pc.local_description().await.unwrap().sdp);
+
+        with_timeout(WebRTCManager::send_ice_restart_offer(&alice_pc, "bob", &alice_conn, &pair.alice_sink))
+            .await
+            .unwrap();
+
+        // The answer is applied and ICE checks run again on the new credentials.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !(alice_conn.remote_desc_ready.load(Ordering::Acquire)
+            && alice_pc.signaling_state() == RTCSignalingState::Stable)
+        {
+            assert!(tokio::time::Instant::now() < deadline, "restart answer never applied");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let ufrag_after = ice_ufrag(&alice_pc.local_description().await.unwrap().sdp);
+        assert_ne!(ufrag_before, ufrag_after, "the restart offer carries new ICE credentials");
+
+        // Same PCs and data channel on both sides.
+        let (alice_pc2, alice_conn2) = entry_parts(&pair.alice, "bob").await;
+        let (bob_pc2, _) = entry_parts(&pair.bob, "alice").await;
+        assert!(Arc::ptr_eq(&alice_pc, &alice_pc2));
+        assert!(Arc::ptr_eq(&bob_pc, &bob_pc2), "bob applied the restart to its existing PC");
+        assert!(Arc::ptr_eq(&alice_dc, alice_conn2.dc.lock().await.as_ref().unwrap()));
+        assert!(Arc::ptr_eq(&bob_conn.dc, &entry_parts(&pair.bob, "alice").await.1.dc));
+
+        assert!(pair.alice.send("bob", "after-restart".into()).await.unwrap());
+        let data = next_named(&mut pair.bob_events, "webrtc_data", Duration::from_secs(10)).await;
+        assert_eq!(data.expect("message after restart")["payload"], "after-restart");
+        assert!(next_named(&mut pair.alice_events, "webrtc_disconnected", Duration::from_secs(1)).await.is_none());
+    }
+
+    /// The remote restarted (new PC) and answered our renegotiation offer from
+    /// it: that answer can't be applied to our PC, so we start over on a new PC.
+    #[tokio::test]
+    async fn an_answer_from_a_new_remote_pc_triggers_a_fresh_offer() {
+        let pair = connected_pair().await;
+        let (alice_pc, alice_conn) = entry_parts(&pair.alice, "bob").await;
+        let offer = alice_pc.create_offer(None).await.unwrap();
+        alice_pc.set_local_description(offer.clone()).await.unwrap();
+
+        // A restarted bob (fresh manager) answers that offer with a brand-new PC.
+        let restarted = test_manager();
+        let (sink, mut rx) = {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<(String, Value)>();
+            (Arc::new(tx) as SharedSink, rx)
+        };
+        with_timeout(restarted.handle_offer("alice", offer.sdp, false, &pair.media, &sink)).await.unwrap();
+        let answer = loop {
+            let (name, p) = with_timeout(rx.recv()).await.unwrap();
+            if name == "webrtc_answer" {
+                break p["sdp"].as_str().unwrap().to_string();
+            }
+        };
+
+        with_timeout(pair.alice.handle_answer("bob", answer, &pair.media, &pair.alice_sink)).await.unwrap();
+        let (new_pc, _) = entry_parts(&pair.alice, "bob").await;
+        assert!(!Arc::ptr_eq(&alice_pc, &new_pc), "alice re-offered on a fresh PC");
+        assert!(alice_conn.being_replaced.load(Ordering::Acquire), "the old connection was retired");
+    }
+
+    #[test]
+    fn retire_claims_the_disconnect_only_once() {
+        let conn = ConnState::new();
+        assert!(conn.retire());
+        assert!(!conn.retire());
+        let replaced = ConnState::new();
+        replaced.being_replaced.store(true, Ordering::Release);
+        assert!(!replaced.retire(), "a replaced connection never reports");
     }
 }

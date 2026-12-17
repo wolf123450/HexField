@@ -14,6 +14,14 @@
 //!
 //! The joiner prints one JSON result line on stdout and exits 0 when the data
 //! channel opened and every ping was echoed, 1 otherwise.
+//!
+//! Long-run mode (plan step 4): `--duration <s>` pings every
+//! `--ping-interval-ms` (default 1000) for that long and recovers like the app:
+//! the manager restarts ICE on its own, and the probe reconnects (re-dialing
+//! the signal server when its route is gone, then a fresh offer) with backoff
+//! after a disconnect, a lost signal route, or `--reconnect-after-secs` without
+//! an echo (the app's heartbeat timeout). It exits 0 when echoes flow again at
+//! the end of the run, and reports reconnects, ICE restarts and downtime.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -46,6 +54,10 @@ Usage: hexfield-netprobe --id <userId> [options]
                          reconnect) inside the echo stage
   --ping-interval-ms <n> Joiner: pause n ms between echoes (default 0), to spread
                          the echo stage over a longer time
+  --duration <s>         Joiner: long-run mode — ping for s seconds after connecting,
+                         reconnect on failures, report downtime (see above)
+  --reconnect-after-secs <n> Long-run mode: reconnect after n s without an echo
+                         (default 25, the app's heartbeat timeout)
   --timeout-secs <n>     Joiner: give up connecting after n s (default 30).
                          Host: exit after n s (default 0 = run until killed)
   --no-relay-retry       Do not re-offer relay-only when the first attempt stalls
@@ -66,6 +78,8 @@ struct Args {
     ping_timeout_secs: u64,
     ping_interval_ms: u64,
     timeout_secs: Option<u64>,
+    duration_secs: Option<u64>,
+    reconnect_after_secs: u64,
     relay_only: bool,
     expect_type: Option<String>,
     no_relay_retry: bool,
@@ -87,6 +101,8 @@ fn parse_args() -> Result<Args, String> {
         ping_timeout_secs: 5,
         ping_interval_ms: 0,
         timeout_secs: None,
+        duration_secs: None,
+        reconnect_after_secs: 25,
         relay_only: false,
         expect_type: None,
         no_relay_retry: false,
@@ -123,6 +139,13 @@ fn parse_args() -> Result<Args, String> {
             }
             "--timeout-secs" => {
                 args.timeout_secs = Some(value("--timeout-secs")?.parse().map_err(|e| format!("--timeout-secs: {e}"))?)
+            }
+            "--duration" => {
+                args.duration_secs = Some(value("--duration")?.parse().map_err(|e| format!("--duration: {e}"))?)
+            }
+            "--reconnect-after-secs" => {
+                args.reconnect_after_secs =
+                    value("--reconnect-after-secs")?.parse().map_err(|e| format!("--reconnect-after-secs: {e}"))?
             }
             "--relay-only" => args.relay_only = true,
             "--expect-type" => {
@@ -210,6 +233,8 @@ impl log::Log for StderrLogger {
 enum ProbeEvent {
     Connected(String),
     Disconnected(String),
+    /// The LAN signal route to this peer closed (its process exited or restarted).
+    RouteLost(String),
     Pong(u64),
 }
 
@@ -222,6 +247,8 @@ struct Probe {
     events: UnboundedReceiver<(String, Value)>,
     /// Set when the manager fell back to a relay-only re-offer.
     relay_retried: bool,
+    /// ICE restart offers the manager sent (`webrtc_ice_restart`).
+    ice_restarts: u32,
 }
 
 impl Probe {
@@ -270,7 +297,7 @@ impl Probe {
                         let relay_only = p.get("relayOnly").and_then(Value::as_bool).unwrap_or(false);
                         self.mgr.handle_offer(&from, s("sdp"), relay_only, &self.media, &self.sink).await
                     }
-                    Some("signal_answer") => self.mgr.handle_answer(&from, s("sdp")).await,
+                    Some("signal_answer") => self.mgr.handle_answer(&from, s("sdp"), &self.media, &self.sink).await,
                     Some("signal_ice") => {
                         let c = p.get("candidate").cloned().unwrap_or_default();
                         let init = RTCIceCandidateInit {
@@ -294,6 +321,11 @@ impl Probe {
                 log::info!("[netprobe] {} not connected yet, relay-only retry", s("userId"));
                 self.relay_retried = true;
             }
+            "webrtc_ice_restart" => {
+                log::info!("[netprobe] ICE restart to {} (attempt {})", s("userId"), p["attempt"]);
+                self.ice_restarts += 1;
+            }
+            "lan_peer_lost" => return Some(ProbeEvent::RouteLost(s("userId"))),
             "webrtc_connected" => return Some(ProbeEvent::Connected(s("userId"))),
             "webrtc_disconnected" => return Some(ProbeEvent::Disconnected(s("userId"))),
             "webrtc_data" => {
@@ -343,7 +375,7 @@ async fn run_host(mut probe: Probe, timeout: Option<Duration>) -> i32 {
             Some(ProbeEvent::Disconnected(peer)) => {
                 println!("{}", json!({ "event": "disconnected", "peer": peer }));
             }
-            Some(ProbeEvent::Pong(_)) => {}
+            Some(ProbeEvent::Pong(_) | ProbeEvent::RouteLost(_)) => {}
             None => break,
         }
     }
@@ -378,14 +410,192 @@ impl EchoStats {
     }
 }
 
+/// Joiner echo-stage settings.
+struct EchoOpts {
+    pings: u32,
+    ping_timeout: Duration,
+    ping_interval: Duration,
+    /// Long-run mode (`--duration`).
+    duration: Option<Duration>,
+    reconnect_after: Duration,
+}
+
+/// Pause before each reconnect attempt in long-run mode (the last value repeats).
+const RECONNECT_BACKOFF: [Duration; 4] =
+    [Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(4), Duration::from_secs(8)];
+
+/// Long-run bookkeeping: echo gaps and downtime.
+struct Outages {
+    interval: Duration,
+    last_pong: Instant,
+    max_gap: Duration,
+    downtime: Duration,
+}
+
+impl Outages {
+    fn new(interval: Duration, now: Instant) -> Self {
+        Outages { interval, last_pong: now, max_gap: Duration::ZERO, downtime: Duration::ZERO }
+    }
+
+    /// A gap counts as downtime when it is longer than two ping intervals
+    /// plus a second of slack; the downtime is the gap minus one interval.
+    fn slack(&self) -> Duration {
+        self.interval * 2 + Duration::from_secs(1)
+    }
+
+    fn add_gap(&mut self, gap: Duration) {
+        self.max_gap = self.max_gap.max(gap);
+        if gap > self.slack() {
+            self.downtime += gap.saturating_sub(self.interval);
+        }
+    }
+
+    fn pong(&mut self, now: Instant) {
+        self.add_gap(now.saturating_duration_since(self.last_pong));
+        self.last_pong = now;
+    }
+
+    /// Close the books at the end of the run (an outage still open counts).
+    fn finish(&mut self, end: Instant) {
+        self.add_gap(end.saturating_duration_since(self.last_pong));
+    }
+}
+
+/// One long-run reconnect attempt: re-dial the signal server if its route is
+/// gone, then a fresh offer (which replaces the old PC).
+async fn reconnect_attempt(probe: &Probe, peer: &str, addr: &str, port: u16) -> Result<(), String> {
+    if !probe.lan_peers.lock().await.contains_key(peer) {
+        let dial = lan::connect_to_lan_peer(
+            peer.to_string(), addr.to_string(), port, probe.id.clone(), probe.lan_peers.clone(), probe.sink.clone(),
+        );
+        tokio::time::timeout(Duration::from_secs(5), dial).await.map_err(|_| "dial timed out".to_string())??;
+        let registered = Instant::now() + Duration::from_secs(2);
+        while !probe.lan_peers.lock().await.contains_key(peer) {
+            if Instant::now() >= registered {
+                return Err("LAN route never registered".into());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    probe.mgr.create_offer(peer, &probe.media, &probe.sink).await
+}
+
+/// Long-run echo stage. Returns true when echoes flow at the end of the run.
+async fn run_long_echo(
+    probe: &mut Probe,
+    peer: &str,
+    addr: &str,
+    port: u16,
+    opts: &EchoOpts,
+    duration: Duration,
+    result: &mut Value,
+) -> bool {
+    let interval = if opts.ping_interval.is_zero() { Duration::from_secs(1) } else { opts.ping_interval };
+    let start = Instant::now();
+    let end = start + duration;
+    let mut outages = Outages::new(interval, start);
+    let mut sent: HashMap<u64, Instant> = HashMap::new();
+    let (mut seq, mut pongs, mut reconnects, mut attempts) = (0u64, 0u32, 0u32, 0u32);
+    let mut rtts: Vec<f64> = Vec::new();
+    let mut next_ping = start;
+    // Set while a reconnect is due; the index picks the backoff pause.
+    let mut reconnect_at: Option<Instant> = None;
+    let mut backoff = 0usize;
+    // Last sign of life (an echo, or a new connection): the heartbeat baseline.
+    let mut last_alive = start;
+
+    loop {
+        let now = Instant::now();
+        if now >= end {
+            break;
+        }
+        if reconnect_at.is_none() && now.saturating_duration_since(last_alive) > opts.reconnect_after {
+            log::info!("[netprobe] no echo for {:?} — reconnecting", opts.reconnect_after);
+            reconnect_at = Some(now);
+        }
+        if let Some(at) = reconnect_at {
+            if now >= at {
+                attempts += 1;
+                log::info!("[netprobe] reconnect attempt {attempts}");
+                if let Err(e) = reconnect_attempt(probe, peer, addr, port).await {
+                    log::warn!("[netprobe] reconnect attempt {attempts} failed: {e}");
+                }
+                let pause = RECONNECT_BACKOFF[backoff.min(RECONNECT_BACKOFF.len() - 1)];
+                backoff += 1;
+                // Give an offer time to connect before the next attempt.
+                reconnect_at = Some(Instant::now() + pause.max(Duration::from_secs(5)));
+            }
+        }
+        if now >= next_ping {
+            let ping = json!({ "type": "probe_ping", "seq": seq });
+            match probe.mgr.send(peer, ping.to_string()).await {
+                Ok(true) => {
+                    sent.insert(seq, Instant::now());
+                    seq += 1;
+                }
+                Ok(false) => log::debug!("[netprobe] no open data channel for ping {seq}"),
+                Err(e) => log::warn!("[netprobe] ping {seq} failed: {e}"),
+            }
+            next_ping = now + interval;
+        }
+        let mut wake = next_ping.min(end).min(last_alive + opts.reconnect_after);
+        if let Some(at) = reconnect_at {
+            wake = wake.min(at);
+        }
+        match probe.next(wake).await {
+            Some(ProbeEvent::Pong(n)) => {
+                if let Some(t) = sent.remove(&n) {
+                    rtts.push(t.elapsed().as_secs_f64() * 1000.0);
+                    pongs += 1;
+                    last_alive = Instant::now();
+                    outages.pong(last_alive);
+                }
+            }
+            Some(ProbeEvent::Connected(p)) if p == peer => {
+                reconnects += 1;
+                reconnect_at = None;
+                backoff = 0;
+                last_alive = Instant::now();
+                // Pings sent on the old connection are gone with it.
+                sent.clear();
+                next_ping = Instant::now();
+            }
+            Some(ProbeEvent::Disconnected(p) | ProbeEvent::RouteLost(p)) if p == peer => {
+                log::info!("[netprobe] lost {peer} — reconnecting");
+                if reconnect_at.is_none() {
+                    reconnect_at = Some(Instant::now());
+                }
+            }
+            _ => {}
+        }
+    }
+    outages.finish(end);
+    // Recovered: an echo arrived within the last few intervals of the run.
+    let recovered = pongs > 0 && end.saturating_duration_since(outages.last_pong) <= outages.slack();
+    result["duration_s"] = json!(duration.as_secs());
+    result["pings"] = json!(seq);
+    result["pongs"] = json!(pongs);
+    result["reconnects"] = json!(reconnects);
+    result["reconnect_attempts"] = json!(attempts);
+    result["ice_restarts"] = json!(probe.ice_restarts);
+    result["downtime_ms"] = json!(outages.downtime.as_millis() as u64);
+    result["max_gap_ms"] = json!(outages.max_gap.as_millis() as u64);
+    result["recovered"] = json!(recovered);
+    if !rtts.is_empty() {
+        let avg = rtts.iter().sum::<f64>() / rtts.len() as f64;
+        let max = rtts.iter().cloned().fold(0.0, f64::max);
+        result["rtt_ms_avg"] = json!((avg * 10.0).round() / 10.0);
+        result["rtt_ms_max"] = json!((max * 10.0).round() / 10.0);
+    }
+    recovered
+}
+
 async fn run_joiner(
     mut probe: Probe,
     addr: String,
     port: u16,
     peer: String,
-    pings: u32,
-    ping_timeout: Duration,
-    ping_interval: Duration,
+    opts: EchoOpts,
     timeout: Duration,
     expect_type: Option<String>,
 ) -> i32 {
@@ -395,7 +605,7 @@ async fn run_joiner(
 
     // 1. Signaling: the same direct dial JoinView does via lan_connect_peer.
     let dial = lan::connect_to_lan_peer(
-        peer.clone(), addr, port, probe.id.clone(), probe.lan_peers.clone(), probe.sink.clone(),
+        peer.clone(), addr.clone(), port, probe.id.clone(), probe.lan_peers.clone(), probe.sink.clone(),
     );
     if let Err(e) = tokio::time::timeout_at(deadline.into(), dial).await.unwrap_or(Err("timed out".into())) {
         result["stage"] = json!("signal");
@@ -460,6 +670,20 @@ async fn run_joiner(
     }
 
     // 3. Data-channel echo round trips.
+    if let Some(duration) = opts.duration {
+        let recovered = run_long_echo(&mut probe, &peer, &addr, port, &opts, duration, &mut result).await;
+        // The connection type can change across a reconnect; report the final one.
+        let connection_type = probe.mgr.connection_type(&peer).await.map(|t| t.as_str());
+        result["final_connection_type"] = json!(connection_type);
+        let type_ok = expect_type.as_deref().map_or(true, |t| connection_type == Some(t));
+        let ok = recovered && type_ok;
+        result["ok"] = json!(ok);
+        result["stage"] = json!(if !recovered { "recover" } else if !type_ok { "type" } else { "done" });
+        println!("{result}");
+        let _ = probe.mgr.destroy_all().await;
+        return if ok { 0 } else { 1 };
+    }
+    let EchoOpts { pings, ping_timeout, ping_interval, .. } = opts;
     let mut echo = EchoStats::default();
     for seq in 0..pings as u64 {
         if seq > 0 && !ping_interval.is_zero() {
@@ -486,6 +710,7 @@ async fn run_joiner(
     result["pings"] = json!(pings);
     result["pongs"] = json!(rtts.len());
     result["reconnects"] = json!(reconnects);
+    result["ice_restarts"] = json!(probe.ice_restarts);
     if !rtts.is_empty() {
         let avg = rtts.iter().sum::<f64>() / rtts.len() as f64;
         let max = rtts.iter().cloned().fold(0.0, f64::max);
@@ -559,16 +784,56 @@ async fn main() {
         lan_peers,
         events: rx,
         relay_retried: false,
+        ice_restarts: 0,
     };
 
     let code = match (args.connect, args.peer) {
         (Some((addr, port)), Some(peer)) => {
             let timeout = Duration::from_secs(args.timeout_secs.unwrap_or(30));
-            let ping_timeout = Duration::from_secs(args.ping_timeout_secs);
-            let ping_interval = Duration::from_millis(args.ping_interval_ms);
-            run_joiner(probe, addr, port, peer, args.pings, ping_timeout, ping_interval, timeout, args.expect_type).await
+            let opts = EchoOpts {
+                pings: args.pings,
+                ping_timeout: Duration::from_secs(args.ping_timeout_secs),
+                ping_interval: Duration::from_millis(args.ping_interval_ms),
+                duration: args.duration_secs.map(Duration::from_secs),
+                reconnect_after: Duration::from_secs(args.reconnect_after_secs),
+            };
+            run_joiner(probe, addr, port, peer, opts, timeout, args.expect_type).await
         }
         _ => run_host(probe, args.timeout_secs.map(Duration::from_secs)).await,
     };
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_gaps_are_not_downtime() {
+        let t0 = Instant::now();
+        let mut o = Outages::new(Duration::from_secs(1), t0);
+        o.pong(t0 + Duration::from_millis(1100));
+        o.pong(t0 + Duration::from_millis(3000)); // 1.9 s gap, under the 3 s slack
+        assert_eq!(o.downtime, Duration::ZERO);
+        assert_eq!(o.max_gap, Duration::from_millis(1900));
+    }
+
+    #[test]
+    fn a_long_gap_counts_minus_one_interval() {
+        let t0 = Instant::now();
+        let mut o = Outages::new(Duration::from_secs(1), t0);
+        o.pong(t0 + Duration::from_secs(1));
+        o.pong(t0 + Duration::from_secs(9)); // 8 s gap
+        assert_eq!(o.downtime, Duration::from_secs(7));
+        assert_eq!(o.max_gap, Duration::from_secs(8));
+    }
+
+    #[test]
+    fn an_outage_still_open_at_the_end_counts() {
+        let t0 = Instant::now();
+        let mut o = Outages::new(Duration::from_secs(1), t0);
+        o.pong(t0 + Duration::from_secs(1));
+        o.finish(t0 + Duration::from_secs(21));
+        assert_eq!(o.downtime, Duration::from_secs(19));
+    }
 }
