@@ -5,7 +5,8 @@
 #
 #   hf-peerA 10.0.1.2 ── 10.0.1.1 hf-natA 198.51.100.2 ─┐
 #                                                        ├─ hf-pub bridge 198.51.100.1
-#   hf-peerB 10.0.2.2 ── 10.0.2.1 hf-natB 198.51.100.3 ─┘   (the "internet"; runs coturn)
+#   hf-peerB 10.0.2.2 ── 10.0.2.1 hf-natB 198.51.100.3 ─┘   (the "internet"; runs coturn,
+#                                                             and hexfield-server for `rdv` cases)
 #
 # The internet is one bridged subnet on purpose: coturn binds each relay socket
 # to the interface of its relay IP, so with a routed, multi-interface "internet"
@@ -30,10 +31,17 @@
 # Usage (needs root, iproute2, iptables, coturn):
 #   netlab.sh up [--nat-a cone|symmetric] [--nat-b cone|symmetric] [--forward-host] [--netem "<args>"] [--no-pub-route]
 #   netlab.sh down
-#   netlab.sh case <name> <nat-a> <nat-b> <forward:yes|no> <ice:stun|turn|relay> <netem|-> <expect:pass|fail|any> [type:lan|direct|relay|-] [route|noroute]
+#   netlab.sh case <name> <nat-a> <nat-b> <forward:yes|no> <ice:stun|turn|relay> <netem|-> <expect:pass|fail|any> [type:lan|direct|relay|-] [route|noroute] [signal:lan|rdv|manual]
 #   netlab.sh matrix            # run the built-in case list, compare against expectations
 #
+# Signal column (how the joiner reaches the host for signaling):
+#   lan     dial the invite endpoint directly (default; JoinView's first step)
+#   rdv     hexfield-server runs on the "internet"; both sides sign in to it, and the
+#           joiner falls back to it after the direct dial fails (plan step 1)
+#   manual  no server: offer/answer codes passed through files (plan step 1b)
+#
 # Env: PROBE=path to hexfield-netprobe (default src-tauri/target/debug/hexfield-netprobe)
+#      SERVER=path to hexfield-server for `rdv` cases (default server/target/debug/hexfield-server)
 #      OUT=directory for logs and results (default /tmp/netlab)
 #      COTURN_ARGS=extra turnserver flags (e.g. --verbose)
 #      PROBE_ARGS=extra flags for both probes (e.g. "--no-relay-retry --trace-deps",
@@ -47,7 +55,9 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 PROBE="${PROBE:-$ROOT/src-tauri/target/debug/hexfield-netprobe}"
 OUT="${OUT:-/tmp/netlab}"
+SERVER="${SERVER:-$ROOT/server/target/debug/hexfield-server}"
 SIGNAL_PORT=7800
+RDV_URL=http://198.51.100.1:7700
 TURN_USER=lab
 TURN_PASS=lab-secret
 NS=(hf-pub hf-natA hf-natB hf-peerA hf-peerB)
@@ -156,8 +166,35 @@ cmd_up() {
   log "up: natA=$nat_a natB=$nat_b forward-host=$forward netem='${netem:-none}' pub-route=$pub_route"
 }
 
+# wait_for <seconds> <file> <pattern>: wait until a line matching pattern appears.
+wait_for() {
+  local i
+  for ((i = 0; i < $1 * 10; i++)); do
+    grep -q "$3" "$2" 2>/dev/null && return 0
+    sleep 0.1
+  done
+  return 1
+}
+
+# Start hexfield-server on the "internet" and wait until it accepts connections.
+start_rendezvous() { # start_rendezvous <case name>
+  [[ -x $SERVER ]] || { log "server not found at $SERVER (cargo build in server/)"; return 1; }
+  rm -f "$OUT/$1.server.db"
+  nsx hf-pub env RUST_LOG=hexfield_server=debug "$SERVER" --host 198.51.100.1 --port 7700 \
+    --db-path "$OUT/$1.server.db" --session-secret "netlab-session-secret-0123456789ab" \
+    >"$OUT/$1.server.log" 2>&1 &
+  local i
+  for ((i = 0; i < 100; i++)); do
+    nsx hf-pub bash -c 'exec 3<>/dev/tcp/198.51.100.1/7700' 2>/dev/null && return 0
+    sleep 0.1
+  done
+  log "hexfield-server did not start (see $OUT/$1.server.log)"
+  return 1
+}
+
 cmd_case() { # see usage
-  local name=$1 nat_a=$2 nat_b=$3 forward=$4 ice=$5 netem=$6 expect=$7 want_type=${8:--} route=${9:-route}
+  local name=$1 nat_a=$2 nat_b=$3 forward=$4 ice=$5 netem=$6 expect=$7 want_type=${8:--} route=${9:-route} signal=${10:-lan}
+  [[ $signal == lan || $signal == rdv || $signal == manual ]] || { log "unknown signal mode: $signal"; exit 2; }
   local up_args=(--nat-a "$nat_a" --nat-b "$nat_b")
   [[ $forward == yes ]] && up_args+=(--forward-host)
   [[ $route == noroute ]] && up_args+=(--no-pub-route)
@@ -190,21 +227,44 @@ cmd_case() { # see usage
   # shellcheck disable=SC2206
   [[ -n ${PROBE_ARGS:-} ]] && extra_args=($PROBE_ARGS)
 
-  nsx hf-peerA "$PROBE" --id host --listen-port "$SIGNAL_PORT" "${ice_args[@]}" "${extra_args[@]}" \
+  # Signaling arguments per side. The host keeps its LAN signal server in
+  # every mode, like the app.
+  local host_signal=(--listen-port "$SIGNAL_PORT") joiner_signal=(--connect "$endpoint" --peer host)
+  local ready="listening"
+  case $signal in
+    rdv)
+      start_rendezvous "$name" || { cmd_down; return 1; }
+      host_signal+=(--rendezvous "$RDV_URL")
+      joiner_signal+=(--rendezvous "$RDV_URL")
+      ready='"state":"connected"'
+      ;;
+    manual)
+      local codes="$OUT/$name.codes"
+      rm -rf "$codes"; mkdir -p "$codes"
+      host_signal=(--offer-out "$codes/offer.json" --answer-in "$codes/answer.json" --timeout-secs 90)
+      joiner_signal=(--offer-in "$codes/offer.json" --answer-out "$codes/answer.json")
+      ready="offer_written"
+      ;;
+  esac
+
+  nsx hf-peerA "$PROBE" --id host "${host_signal[@]}" "${ice_args[@]}" "${extra_args[@]}" \
     >"$OUT/$name.host.out" 2>"$OUT/$name.host.err" &
-  sleep 1
+  # The manual offer waits for ICE gathering, the rendezvous for sign-in.
+  wait_for 15 "$OUT/$name.host.out" "$ready" || log "host not ready after 15 s (continuing)"
   local type_args=()
   [[ $want_type != - ]] && type_args=(--expect-type "$want_type")
   local joiner_env=()
   # shellcheck disable=SC2206
   [[ -n ${JOINER_ENV:-} ]] && joiner_env=(env $JOINER_ENV)
   local result code=0
-  result=$(nsx hf-peerB "${joiner_env[@]}" "$PROBE" --id joiner --connect "$endpoint" --peer host \
+  result=$(nsx hf-peerB "${joiner_env[@]}" "$PROBE" --id joiner "${joiner_signal[@]}" \
     --pings 20 --timeout-secs 30 "${ice_args[@]}" "${type_args[@]}" "${extra_args[@]}" 2>"$OUT/$name.joiner.err") || code=$?
   [[ -z $pcap_pid ]] || { kill "$pcap_pid" 2>/dev/null; wait "$pcap_pid" 2>/dev/null || true; }
   cp "$OUT/coturn.log" "$OUT/$name.coturn.log" 2>/dev/null || true
   cmd_down
 
+  local ice_col=$ice
+  [[ $signal == lan ]] || ice_col+="+$signal"
   local got=pass
   [[ $code -eq 0 ]] || got=fail
   local verdict=OK
@@ -212,12 +272,12 @@ cmd_case() { # see usage
   [[ $got == "$expect" || $expect == any ]] || verdict=UNEXPECTED
   echo "$result" >"$OUT/$name.json"
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-    "$verdict" "$name" "$nat_a/$nat_b" "$forward" "$ice" "${netem// /_}" "$expect" "$got" "$result" \
+    "$verdict" "$name" "$nat_a/$nat_b" "$forward" "$ice_col" "${netem// /_}" "$expect" "$got" "$result" \
     | tee -a "$OUT/results.tsv"
   [[ $verdict == OK ]]
 }
 
-# name | natA | natB | forward | ice | netem | expected | connection type (checked when it passes) | [route|noroute]
+# name | natA | natB | forward | ice | netem | expected | connection type (checked when it passes) | [route|noroute] | [signal]
 # Expectations document today's behaviour; flip a row when a fix lands.
 #   cone-nofwd-stun      → rendezvous fallback for invites without a port forward
 #   *-loss / *-lossy     → `any` (step 6a). webrtc-sctp 0.17.1 could desync its ack point
@@ -238,6 +298,12 @@ cmd_case() { # see usage
 #                          first failed send (plan step 3b). Passes only through
 #                          the relay-only retry (webrtc_manager.rs,
 #                          RELAY_RETRY_AFTER = 15 s); expect connect_ms ≈ 17 s
+#   *-nofwd-rdv          → no port forward: the direct dial to the host's LAN address
+#                          times out (5 s) and signaling falls back to hexfield-server
+#                          (plan step 1); expect signal "rendezvous", connect_ms ≈ 6 s
+#   *-nofwd-manual       → no server: offer/answer codes exchanged as files (plan step 1b).
+#                          Symmetric NAT on both sides cannot work without TURN, which a
+#                          manual exchange has no credentials for
 CASES=(
   "cone-fwd-stun             cone      cone      yes stun  -                         pass direct"
   "cone-nofwd-stun           cone      cone      no  stun  -                         fail -"
@@ -252,6 +318,10 @@ CASES=(
   "symA-symB-fwd-turn        symmetric symmetric yes turn  -                         pass relay"
   "symA-coneB-fwd-turn       symmetric cone      yes turn  -                         pass relay"
   "symA-symB-fwd-turn-noroute symmetric symmetric yes turn -                         pass relay noroute"
+  "cone-nofwd-rdv            cone      cone      no  stun  -                         pass direct route rdv"
+  "symA-symB-nofwd-rdv-turn  symmetric symmetric no  turn  -                         pass relay  route rdv"
+  "cone-nofwd-manual         cone      cone      no  stun  -                         pass direct route manual"
+  "symA-symB-nofwd-manual    symmetric symmetric no  stun  -                         fail -      route manual"
 )
 
 cmd_matrix() {
@@ -261,7 +331,7 @@ cmd_matrix() {
   for row in "${CASES[@]}"; do
     # shellcheck disable=SC2086
     set -- $row
-    cmd_case "$1" "$2" "$3" "$4" "$5" "${6//_/ }" "$7" "$8" "${9:-route}" || failures=$((failures + 1))
+    cmd_case "$1" "$2" "$3" "$4" "$5" "${6//_/ }" "$7" "$8" "${9:-route}" "${10:-lan}" || failures=$((failures + 1))
   done
   write_summary
   log "$failures unexpected result(s)"

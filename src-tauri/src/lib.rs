@@ -9,6 +9,7 @@ use tauri::image::Image;
 mod db;
 mod commands;
 pub mod event_sink;
+pub mod rendezvous;
 #[cfg(feature = "native-media")]
 mod capture;
 #[cfg(not(mobile))]
@@ -34,7 +35,9 @@ use commands::webrtc_commands::*;
 pub struct AppState {
     pub db: Mutex<rusqlite::Connection>,
     /// Sender to the rendezvous-server WS actor.
-    pub signal_tx: Arc<Mutex<Option<tokio::sync::mpsc::Sender<serde_json::Value>>>>,
+    pub signal_tx: Arc<rendezvous::SignalTxSlot>,
+    /// Join-time connections to other rendezvous servers, and the peers routed through them.
+    pub rendezvous_extra: Arc<rendezvous::ExtraConnections>,
     /// Direct LAN WS senders: `userId → UnboundedSender`. Desktop only.
     #[cfg(not(mobile))]
     pub lan_peers: Arc<lan::LanPeers>,
@@ -118,6 +121,7 @@ pub fn run() {
             app.manage(AppState {
                 db: Mutex::new(conn),
                 signal_tx: Arc::new(Mutex::new(None)),
+                rendezvous_extra: Arc::new(rendezvous::ExtraConnections::default()),
                 #[cfg(not(mobile))]
                 lan_peers: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 #[cfg(not(mobile))]
@@ -266,7 +270,9 @@ pub fn run() {
             db_tally_governance_motion,
             // Signaling
             signal_connect,
+            signal_connect_extra,
             signal_disconnect,
+            signal_disconnect_extra,
             signal_send,
             // LAN discovery & direct signaling (desktop only)
             #[cfg(not(mobile))]

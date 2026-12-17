@@ -117,7 +117,7 @@ async function join() {
     if (!connected) {
       joiningLabel.value = 'Falling back to rendezvous signaling…'
       try {
-        await networkStore.connectRendezvousForJoin(identityStore.userId ?? '', invite.rendezvous)
+        await networkStore.connectRendezvousForJoin(identityStore.userId ?? '', invite.rendezvous, invite.userId)
       } catch (e: unknown) {
         throw new Error(
           e instanceof Error && e.message

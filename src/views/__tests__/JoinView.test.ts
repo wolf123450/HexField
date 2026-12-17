@@ -4,7 +4,7 @@
  *  - direct/LAN endpoints are tried first; rendezvous fallback is skipped
  *    entirely when one connects
  *  - when no endpoint connects, connectRendezvousForJoin() is called with
- *    the invite's `rendezvous` field
+ *    the invite's `rendezvous` field and the inviter's userId
  *  - a rendezvous connection failure (not configured, unreachable, timeout)
  *    surfaces a clear message naming the inviter
  *  - a `peer_unavailable` rejection from waitForPeer surfaces a distinct
@@ -123,7 +123,7 @@ describe('JoinView — rendezvous signaling fallback', () => {
 
     await mountJoinView()
 
-    expect(networkStoreMock.connectRendezvousForJoin).toHaveBeenCalledWith('user-joiner', 'https://rdv.example')
+    expect(networkStoreMock.connectRendezvousForJoin).toHaveBeenCalledWith('user-joiner', 'https://rdv.example', 'user-host')
     expect(networkStoreMock.connectToPeer).toHaveBeenCalledWith('user-host')
     expect(serversStoreMock.joinFromManifest).toHaveBeenCalled()
   })

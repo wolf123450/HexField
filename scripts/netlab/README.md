@@ -23,23 +23,40 @@ machine with root, including WSL2.
 
 - **`hexfield-netprobe`** (`src-tauri/src/bin/netprobe.rs`, built with
   `--features netprobe`): a headless command-line driver for the app's real
-  `lan.rs` signaling and `webrtc_manager.rs` WebRTC code. The networking layer
-  sends its events through `EventSink` (`src-tauri/src/event_sink.rs`) instead of
-  the Tauri `AppHandle`. The joiner prints one JSON line with the stage it
+  `lan.rs` signaling, `rendezvous.rs` WebSocket client and `webrtc_manager.rs`
+  WebRTC code. The networking layer sends its events through `EventSink`
+  (`src-tauri/src/event_sink.rs`) instead of the Tauri `AppHandle`. The joiner prints one JSON line with the stage it
   reached, time to connect, the selected ICE candidate types (host, srflx or
   relay) and data-channel echo round-trip times.
 - **`netlab.sh`**: builds five network namespaces (two peers, two NAT routers and
   a "public internet" namespace that runs coturn for STUN and TURN), sets the NAT
   type of each router, optionally adds a port forward and `tc netem` impairment,
   then runs a host probe and a joiner probe.
+- **`hexfield-server`** (`server/`): started on the "internet" for cases with
+  signal mode `rdv`. Both probes sign in to it with a fresh Ed25519 key; the
+  joiner dials the invite endpoint first and falls back to the server after
+  5 s, like `JoinView`.
+
+Signal modes (10th case column, default `lan`):
+
+| mode | joiner reaches the host through | plan step |
+|---|---|---|
+| `lan` | a direct dial to the invite endpoint | — |
+| `rdv` | the direct dial, then `hexfield-server` | 1 |
+| `manual` | offer/answer files in `$OUT/<case>.codes/` (no server) | 1b |
+
+The `manual` files hold the raw non-trickle SDP (`{"v":1,"from","sdp"}`). The
+app wraps the same SDP in a signed, compressed code (`directConnectService.ts`).
 
 ## Run locally (Linux or WSL2)
 
 ```bash
-sudo apt-get install -y coturn iproute2 iptables jq
+sudo apt-get install -y coturn iproute2 iptables jq libsqlite3-dev
 (cd src-tauri && cargo build --features netprobe --bin hexfield-netprobe)
-sudo PROBE=$PWD/src-tauri/target/debug/hexfield-netprobe bash scripts/netlab/netlab.sh matrix
-# One case (name natA natB forward ice netem expect [type] [route|noroute]):
+(cd server && cargo build)   # for the `rdv` rows
+sudo PROBE=$PWD/src-tauri/target/debug/hexfield-netprobe SERVER=$PWD/server/target/debug/hexfield-server \
+  bash scripts/netlab/netlab.sh matrix
+# One case (name natA natB forward ice netem expect [type] [route|noroute] [lan|rdv|manual]):
 sudo PROBE=… bash scripts/netlab/netlab.sh case mycase symmetric cone yes turn "delay 100ms loss 5%" pass
 # Debug one case: raw ICE outcome, every ICE check, packet capture, coturn detail
 sudo PROBE=… PCAP=1 COTURN_ARGS=--verbose PROBE_ARGS="--no-relay-retry --trace-deps" \
@@ -47,8 +64,8 @@ sudo PROBE=… PCAP=1 COTURN_ARGS=--verbose PROBE_ARGS="--no-relay-retry --trace
 ```
 
 Results are written to `/tmp/netlab/results.tsv`, with per-case logs next to it
-(`<case>.host.err`, `<case>.joiner.err`, `<case>.coturn.log`, and `<case>.pcap`
-with `PCAP=1`). Set `OUT=` to change the directory.
+(`<case>.host.err`, `<case>.joiner.err`, `<case>.coturn.log`, `<case>.server.log`
+for `rdv` rows, and `<case>.pcap` with `PCAP=1`). Set `OUT=` to change the directory.
 
 Only one lab run can use the namespaces at a time. Wrap runs in
 `flock /tmp/netlab.lock …` when several people or agents share a machine. If

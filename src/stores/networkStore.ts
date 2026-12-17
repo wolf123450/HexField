@@ -3,7 +3,7 @@ import { ref, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { signalingService } from '@/services/signalingService'
-import type { SignalPayload } from '@/services/signalingService'
+import type { SignalPayload, ExtraSignalState } from '@/services/signalingService'
 import { WebRTCService, webrtcService } from '@/services/webrtcService'
 import type { ConnectionType } from '@/services/webrtcService'
 import { startSync, handleSyncMessage, setSendFn } from '@/services/syncService'
@@ -22,6 +22,7 @@ import {
   isValidVoiceJoin,
 } from '@/utils/peerValidator'
 import { logger } from '@/utils/logger'
+import { rendezvousWsUrl, sameRendezvous } from '@/utils/rendezvousUrl'
 
 export type SignalingState = 'disconnected' | 'connecting' | 'connected' | 'error'
 
@@ -64,6 +65,13 @@ export const useNetworkStore = defineStore('network', () => {
    * whenever that is set.
    */
   let _rendezvousUrlOverride: string | null = null
+  /** Base URL of the server the primary rendezvous WebSocket was opened to. */
+  let _connectedRendezvousUrl: string | null = null
+  /**
+   * Waiters for extra (join-time) rendezvous connections, keyed by /ws URL:
+   * settled by `signal_extra_state` events.
+   */
+  const _extraRendezvousWaiters = new Map<string, Array<{ resolve: () => void; reject: (e: Error) => void }>>()
   /** TURN credentials obtained from rendezvous server. */
   let _turnCredentials: { urls: string[]; username: string; credential: string } | null = null
   /** Re-fetches TURN credentials before they expire. */
@@ -186,6 +194,7 @@ export const useNetworkStore = defineStore('network', () => {
     await signalingService.init(
       handleSignalMessage,
       handleStateChange,
+      handleExtraState,
     )
 
     // Give syncService a way to send to peers
@@ -419,9 +428,8 @@ export const useNetworkStore = defineStore('network', () => {
     // Connect WebSocket through the WS signaling relay. The token goes in the
     // Authorization header of the upgrade (never the URL); the server takes
     // the user ID from it.
-    const wsScheme = rendezvousUrl.startsWith('https') ? 'wss' : 'ws'
-    const wsBase = rendezvousUrl.replace(/^https?/, wsScheme)
-    await signalingService.connect(`${wsBase}/ws`, token)
+    await signalingService.connect(rendezvousWsUrl(rendezvousUrl), token)
+    _connectedRendezvousUrl = rendezvousUrl
     logger.info('network', 'Connected to rendezvous WS')
     scheduleSessionRefresh(rendezvousUrl, localUserId)
 
@@ -434,6 +442,21 @@ export const useNetworkStore = defineStore('network', () => {
    * session token used for `/ws` and as `Authorization: Bearer` on REST calls.
    */
   async function authenticateRendezvous(rendezvousUrl: string, localUserId: string): Promise<string> {
+    const { token, expiresAt } = await requestRendezvousToken(rendezvousUrl, localUserId)
+    _rendezvousToken = token
+    _rendezvousTokenExpiresAt = expiresAt
+    logger.info('network', 'Authenticated with rendezvous server')
+    return token
+  }
+
+  /**
+   * The challenge/verify exchange itself, without storing the token: also
+   * used for extra (join-time) connections, whose tokens must not replace
+   * the primary connection's.
+   */
+  async function requestRendezvousToken(
+    rendezvousUrl: string, localUserId: string,
+  ): Promise<{ token: string; expiresAt: number | null }> {
     const { useIdentityStore } = await import('./identityStore')
     const identityStore = useIdentityStore()
 
@@ -471,10 +494,7 @@ export const useNetworkStore = defineStore('network', () => {
     if (!verifyResp.ok) throw new Error('Auth verify failed')
     const { token, expires_at } = await verifyResp.json()
     if (typeof token !== 'string' || !token) throw new Error('Auth verify returned no token')
-    _rendezvousToken = token
-    _rendezvousTokenExpiresAt = typeof expires_at === 'number' ? expires_at : null
-    logger.info('network', 'Authenticated with rendezvous server')
-    return token
+    return { token, expiresAt: typeof expires_at === 'number' ? expires_at : null }
   }
 
   /**
@@ -548,15 +568,25 @@ export const useNetworkStore = defineStore('network', () => {
    * on the Rust side can route the offer/answer/ICE exchange through it
    * instead of a direct LAN connection.
    *
-   * A no-op if signaling is already connected (e.g. this app already has its
-   * own rendezvous server configured and connected at startup). Otherwise
-   * connects using `url` — normally the invite's `rendezvous` field — falling
-   * back to the locally configured rendezvousServerUrl if `url` is empty.
-   * Throws if neither is available, or if the connection can't be confirmed
-   * within `timeoutMs`.
+   * If signaling is already connected, the existing connection is reused
+   * when it goes to the invite's server (or the invite names none). When the
+   * invite names a different server, an extra connection to that server is
+   * opened next to the primary one and signals to `peerId` (the inviter) go
+   * through it; the primary connection is left alone.
+   *
+   * Otherwise connects using `url` — normally the invite's `rendezvous`
+   * field — falling back to the locally configured rendezvousServerUrl if
+   * `url` is empty. Throws if neither is available, or if the connection
+   * can't be confirmed within `timeoutMs`.
    */
-  async function connectRendezvousForJoin(localUserId: string, url: string | undefined, timeoutMs = 8000): Promise<void> {
-    if (signalingState.value === 'connected') return
+  async function connectRendezvousForJoin(
+    localUserId: string, url: string | undefined, peerId?: string, timeoutMs = 8000,
+  ): Promise<void> {
+    if (signalingState.value === 'connected') {
+      if (!url || !peerId || sameRendezvous(url, _connectedRendezvousUrl)) return
+      await connectExtraRendezvous(localUserId, url, peerId, timeoutMs)
+      return
+    }
 
     let target = url
     if (!target) {
@@ -568,6 +598,64 @@ export const useNetworkStore = defineStore('network', () => {
     _rendezvousUrlOverride = target
     await connectToRendezvous(localUserId)
     await waitForConnected(timeoutMs)
+  }
+
+  /**
+   * Open an extra rendezvous connection to `url` that carries the signals
+   * to `peerId`, and wait until it is open. Its session token is kept apart
+   * from the primary one. The connection stays open until `disconnect()`, so
+   * later renegotiations (voice, video) with that peer still reach it; it is
+   * not reconnected if the server drops it.
+   */
+  async function connectExtraRendezvous(localUserId: string, url: string, peerId: string, timeoutMs: number) {
+    const { token } = await requestRendezvousToken(url, localUserId)
+    const wsUrl = rendezvousWsUrl(url)
+    const opened = waitForExtraRendezvous(wsUrl, timeoutMs)
+    try {
+      await signalingService.connectExtra(wsUrl, token, [peerId])
+    } catch (e) {
+      opened.catch(() => {})
+      settleExtraWaiters(wsUrl, new Error('Could not open the connection to the invite\'s rendezvous server'))
+      throw e
+    }
+    await opened
+    logger.info('network', 'Connected to the invite\'s rendezvous server for', peerId)
+  }
+
+  function waitForExtraRendezvous(wsUrl: string, timeoutMs: number): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        settleExtraWaiters(wsUrl, new Error('Signaling connection timed out'))
+      }, timeoutMs)
+      const list = _extraRendezvousWaiters.get(wsUrl) ?? []
+      list.push({
+        resolve: () => { clearTimeout(timer); resolve() },
+        reject:  (e) => { clearTimeout(timer); reject(e) },
+      })
+      _extraRendezvousWaiters.set(wsUrl, list)
+    })
+  }
+
+  /** Resolve (no error) or reject every waiter for `wsUrl`. */
+  function settleExtraWaiters(wsUrl: string, error?: Error) {
+    const list = _extraRendezvousWaiters.get(wsUrl)
+    if (!list) return
+    _extraRendezvousWaiters.delete(wsUrl)
+    for (const w of list) {
+      if (error) w.reject(error)
+      else w.resolve()
+    }
+  }
+
+  function handleExtraState({ url, state }: ExtraSignalState) {
+    logger.debug('network', `extra rendezvous ${url}: ${state}`)
+    if (state === 'connected') settleExtraWaiters(url)
+    else if (state === 'error' || state === 'disconnected') {
+      settleExtraWaiters(url, new Error(
+        state === 'error' ? 'Could not reach the invite\'s rendezvous server' : 'The invite\'s rendezvous server closed the connection',
+      ))
+      if (state === 'disconnected') logger.warn('network', 'Extra rendezvous connection closed:', url)
+    }
   }
 
   /**
@@ -618,6 +706,11 @@ export const useNetworkStore = defineStore('network', () => {
       sessionRefreshTimer = null
     }
     _rendezvousUrlOverride = null
+    _connectedRendezvousUrl = null
+    for (const wsUrl of [..._extraRendezvousWaiters.keys()]) {
+      settleExtraWaiters(wsUrl, new Error('Disconnected'))
+    }
+    signalingService.disconnectExtra().catch(() => {})
     serverUrl.value = ''
     if (reconnectTimer) {
       clearTimeout(reconnectTimer)
