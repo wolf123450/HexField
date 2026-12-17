@@ -203,13 +203,14 @@ and it does not check that the peer is a member of the channel's server. Edit
 |---|---|
 | Signature | Valid under a known key of `authorId`. No known key → drop. |
 | Live sender | The peer that sent a live `mutation` message must be `authorId`. (Sync relays third-party history, so it has no sender check.) |
-| Channel/server | Live path: a real `channelId` must be a channel of the wire's `serverId` in our DB. |
+| Channel/server | Live path: a real `channelId` must be a channel of the wire's `serverId` in our DB. Every mutation is attributed to one known server (spec 11 §3.1); on the live path that must be the wire's `serverId`. |
+| Ban / membership | A banned author is rejected. Every author except a joiner must be a member of the server (or its owner). |
 | `edit` | Target message must be in our DB, in the same channel, and authored by `authorId`. |
-| `delete` | As `edit`, but an admin/owner of the message's server may delete others' messages. |
+| `delete` | As `edit`, but a member with `MANAGE_MESSAGES` (moderator, admin, owner) may delete others' messages. |
 | `reaction_add` / `reaction_remove` | Target message in our DB and same channel; the reacting user is `authorId` (the signer). |
-| `member_join` | Self-join only (`authorId === targetId === payload.userId`). Verified with the key it introduces, which must match any key already known for that user (no key replacement). Roles other than `member` only for the server owner. |
+| `member_join` | Self-join only (`authorId === targetId === payload.userId`). Verified with the key it introduces, which must match any key already known for that user (no key replacement). Roles other than `member` only for the server owner. Everyone but the owner needs a join admission (spec 11 §4.1). |
 | `member_profile_update` | `targetId === authorId`. |
-| Server / role / channel / moderation / emoji / voice / governance | Signature only. Per-author permission checks (spec 11) are not implemented yet — see `docs/TODO.md`. |
+| Server / role / channel / moderation / emoji / voice / governance | The permission in spec 11 §3.1, checked with `hasPermission` against the author's current roles. |
 
 An edit/delete/reaction whose target message is unknown is **dropped, not held**. It is not stored, so negentropy offers it again on the next sync session, after the message has arrived.
 

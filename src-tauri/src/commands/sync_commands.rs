@@ -541,7 +541,11 @@ fn list_channels(conn: &rusqlite::Connection, server_ids: &[String]) -> Result<V
 
 /// Receive-side gate: keep only the pushed messages that belong to the frame's
 /// (`server_id`, `channel_id`) scope. Rows for another channel or server, or for
-/// a channel we don't have in that server, are dropped.
+/// a channel we don't have in that server, are dropped, and so are rows whose
+/// author is not a member of the server (as on the live path; the member's
+/// `member_join` is synced first, and a dropped row is offered again next sync).
+/// Synced rows carry no signature we can check, so `verified` is always cleared
+/// rather than taken from the peer.
 #[tauri::command]
 pub fn sync_scope_messages(
     state: State<AppState>,
@@ -563,7 +567,27 @@ fn scope_messages(
         return Ok(vec![]);
     }
     messages.retain(|m| m.channel_id == channel_id && m.server_id == server_id);
-    Ok(messages)
+    let mut kept = Vec::with_capacity(messages.len());
+    for mut m in messages {
+        if is_member(conn, server_id, &m.author_id)? {
+            m.verified = false;
+            kept.push(m);
+        }
+    }
+    Ok(kept)
+}
+
+/// True when `user_id` has a member row in `server_id`.
+fn is_member(conn: &rusqlite::Connection, server_id: &str, user_id: &str) -> Result<bool, String> {
+    if user_id.is_empty() {
+        return Ok(false);
+    }
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM members WHERE server_id = ?1 AND user_id = ?2)",
+        [server_id, user_id],
+        |r| r.get::<_, bool>(0),
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// Receive-side gate for pushed mutations; see `sync_scope_messages`.
@@ -616,6 +640,13 @@ mod tests {
         for s in ["srv-a", "srv-b"] {
             conn.execute(
                 "INSERT INTO servers (id, name, owner_id, created_at, raw_json) VALUES (?1, ?1, 'owner', '2025-01-01', '{}')",
+                [s],
+            ).unwrap();
+        }
+        for s in ["srv-a", "srv-b"] {
+            conn.execute(
+                "INSERT INTO members (user_id, server_id, display_name, joined_at, public_sign_key, public_dh_key)
+                 VALUES ('alice', ?1, 'Alice', '2025-01-01', 'sk', 'dh')",
                 [s],
             ).unwrap();
         }
@@ -786,6 +817,21 @@ mod tests {
         // Frame claims channel cb is in server A
         assert!(scope_messages(&conn, "srv-a", "cb", pushed.clone()).unwrap().is_empty());
         assert!(scope_messages(&conn, "srv-a", SERVER_CHANNEL, pushed).unwrap().is_empty());
+    }
+
+    #[test]
+    fn scope_messages_drops_non_member_authors_and_clears_verified() {
+        let conn = test_conn();
+        seed(&conn);
+        let mut stranger = message(&uid(2), "ca", "srv-a");
+        stranger.author_id = "mallory".into();
+        let mut anonymous = message(&uid(3), "ca", "srv-a");
+        anonymous.author_id = String::new();
+        let pushed = vec![message(&uid(1), "ca", "srv-a"), stranger, anonymous];
+        let kept = scope_messages(&conn, "srv-a", "ca", pushed).unwrap();
+        assert_eq!(ids_of(&kept, |m| &m.id), vec![uid(1)]);
+        // The peer said verified = true; we never take that from the wire
+        assert!(!kept[0].verified);
     }
 
     #[test]

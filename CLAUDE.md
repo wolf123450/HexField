@@ -36,7 +36,7 @@ src/                          # Vue frontend
     settingsStore.ts           # User preferences persistence
   services/
     cryptoService.ts           # libsodium WASM — ALL crypto ops; private keys held here only
-    mutationAuth.ts            # signMutation / authorizeMutation — mutation signing + receive checks (spec 08 §5)
+    mutationAuth.ts            # signMutation / authorizeMutation / join admissions — signing + receive checks (spec 08 §5, spec 11)
   components/
     layout/                    # 4-column grid: ServerRail, ChannelSidebar, MainPane, MemberList
     chat/                      # MessageHistory, MessageBubble, MessageInput, TypingIndicator
@@ -443,6 +443,7 @@ Issues that have already been encountered and fixed. **Do not re-introduce these
 | Mutations were applied from any peer with `verified: true` and no signature or author check | Create every mutation with `signMutation({...})` and send it with `serializeMutation()` (carries `sig` and `emojiId`); persist with `mutationToRow()` (carries `sig`). Receivers run `authorizeMutation()` — a hand-built literal or a wire subset without `sig` is rejected by every peer |
 | `[patch.crates-io]` is silently ignored when the vendored version does not match what `Cargo.lock` resolves (cargo only warns "patch was not used") | After touching `src-tauri/patches/webrtc-sctp` or bumping `webrtc`, confirm with `cargo tree -i webrtc-sctp` that the path copy is used. Run the vendored crate's own tests from its directory with a separate `CARGO_TARGET_DIR`; its 2 `fuzz_artifact_test` failures are upstream (the crates.io package lacks `fuzz/artifacts`) |
 | NAT lab `flock /tmp/netlab.lock` hangs after a case was killed mid-run | The killed case's `turnserver` inherits the lock fd. Kill the leftover `turnserver` before the next run |
+| Members could sign any server/role/channel mutation, and any self-signed `member_join` was accepted | `authorizeMutation` checks spec 11 permissions (`src/utils/permissions.ts`) and needs a join admission (spec 11 §4.1). Admit joiners only via `serversStore.admitMember` (never a raw `upsertMember` with peer-sent keys); a new server-level mutation type must be added to `SUPPORTED_TYPES` and the spec 11 §3.1 table, and its content must let it be attributed to one server (`serverId`) |
 | `handleMutationMessage` in networkStore.ts did not handle `channel_create/update/delete` mutations | Real-time channel mutations (e.g. creating a voice channel) only synced via negentropy, not the real-time broadcast path. Fix: added channel mutation routing in `handleMutationMessage` to call `channelsStore.applyChannelMutation(mutation)`. |
 
 ---

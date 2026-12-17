@@ -1680,6 +1680,14 @@ export const useNetworkStore = defineStore('network', () => {
     })
   }
 
+  /** Text shown to a joiner whose open-mode join was refused by `admitMember`. */
+  const JOIN_DENY_TEXT: Record<string, string> = {
+    not_found:    'Server not found',
+    missing_keys: 'Join request is missing identity keys',
+    banned:       'You are banned from this server',
+    key_conflict: 'Your identity keys do not match the keys known for your user ID',
+  }
+
   /** Received by the server owner — validate token, send back full manifest (or queue if closed). */
   async function handleServerJoinRequest(
     fromUserId: string,
@@ -1739,18 +1747,20 @@ export const useNetworkStore = defineStore('network', () => {
       return
     }
 
-    // Open mode — upsert the joiner and send manifest immediately
-    if (joinerPublicSignKey && joinerPublicDHKey) {
-      await serversStore.upsertMember({
-        userId:        fromUserId,
-        serverId,
-        displayName:   joinerDisplayName,
-        publicSignKey: joinerPublicSignKey,
-        publicDHKey:   joinerPublicDHKey,
-        roles:         ['member'],
-        joinedAt:      new Date().toISOString(),
-        onlineStatus:  'online',
-      })
+    // Open mode — admit the joiner and send the manifest immediately. admitMember
+    // refuses missing keys, banned users and a key change for a known user ID,
+    // and signs the admission the joiner's member_join must carry (spec 11 §4.1).
+    const admit = await serversStore.admitMember({
+      userId:        fromUserId,
+      serverId,
+      displayName:   joinerDisplayName,
+      publicSignKey: joinerPublicSignKey,
+      publicDHKey:   joinerPublicDHKey,
+    })
+    if (!admit.ok) {
+      logger.warn('network', 'join denied:', admit.reason, 'from:', fromUserId)
+      sendToPeer(fromUserId, { type: 'server_join_denied', reason: admit.reason, error: JOIN_DENY_TEXT[admit.reason] })
+      return
     }
 
     const manifest: ServerManifest = {
@@ -1763,6 +1773,7 @@ export const useNetworkStore = defineStore('network', () => {
         publicSignKey: identityStore.publicSignKey ?? '',
         publicDHKey:   identityStore.publicDHKey   ?? '',
       },
+      admission: admit.admission,
     }
 
     sendToPeer(fromUserId, { type: 'server_manifest', manifest })
