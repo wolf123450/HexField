@@ -679,12 +679,43 @@ export const useNetworkStore = defineStore('network', () => {
 
   // ── Typing indicators ──────────────────────────────────────────────────────
 
+  /**
+   * Typing indicators go only to members of the channel's server. A channel we
+   * cannot place in a server sends nothing.
+   */
   function sendTypingStart(channelId: string) {
-    broadcast({ type: 'typing_start', channelId })
+    sendTypingToServer({ type: 'typing_start', channelId })
   }
 
   function sendTypingStop(channelId: string) {
-    broadcast({ type: 'typing_stop', channelId })
+    sendTypingToServer({ type: 'typing_stop', channelId })
+  }
+
+  function sendTypingToServer(payload: { type: 'typing_start' | 'typing_stop'; channelId: string }) {
+    findChannelServerId(payload.channelId)
+      .then(serverId => {
+        if (serverId) return broadcastToServer(serverId, payload)
+        logger.warn('network', payload.type, ': channel', payload.channelId, 'is not in a known server, not sent')
+      })
+      .catch(e => logger.warn('network', payload.type, 'error:', e))
+  }
+
+  async function findChannelServerId(channelId: string): Promise<string | null> {
+    const { useChannelsStore } = await import('./channelsStore')
+    for (const [serverId, list] of Object.entries(useChannelsStore().channels)) {
+      if (list.some(c => c.id === channelId)) return serverId
+    }
+    return null
+  }
+
+  /** True when we joined the server that owns `channelId` and `userId` is a member of it. */
+  async function sharesChannelServer(userId: string, channelId: string): Promise<boolean> {
+    const serverId = await findChannelServerId(channelId)
+    if (!serverId) return false
+    const { useServersStore } = await import('./serversStore')
+    const serversStore = useServersStore()
+    return serversStore.joinedServerIds.includes(serverId)
+      && await serversStore.isServerMember(serverId, userId)
   }
 
   function getTypingUsers(channelId: string): string[] {
@@ -787,7 +818,12 @@ export const useNetworkStore = defineStore('network', () => {
         break
       case 'typing_start':
         if (!isValidTypingStart(msg)) { logger.warn('network', 'invalid typing_start from', userId); return }
-        handleTypingStart(userId, msg.channelId as string)
+        sharesChannelServer(userId, msg.channelId as string)
+          .then(ok => {
+            if (ok) handleTypingStart(userId, msg.channelId as string)
+            else logger.warn('network', 'typing_start from', userId, 'for a channel outside our shared servers, dropped')
+          })
+          .catch(e => logger.warn('network', 'typing_start error:', e))
         break
       case 'typing_stop':
         handleTypingStopEvent(userId)
@@ -899,8 +935,18 @@ export const useNetworkStore = defineStore('network', () => {
   }
 
   async function handleMutationMessage(fromUserId: string, msg: Record<string, unknown>) {
-    const raw = msg.mutation as Record<string, unknown>
+    let raw = msg.mutation as Record<string, unknown>
     if (!raw || typeof raw !== 'object') return
+    if (raw.type === 'edit') {
+      // Edit text and its signature arrive only inside envelopes (spec 08 §4.2).
+      const { useMessagesStore } = await import('./messagesStore')
+      const opened = await useMessagesStore().openEditMutation(msg.serverId, raw, msg.envelopes)
+      if (!opened) {
+        logger.warn('network', 'edit from', fromUserId, 'rejected: no envelope for us opens')
+        return
+      }
+      raw = opened
+    }
     // Signature + authorship checks (spec 08 §5). Only an authorized mutation is
     // applied, and only then is it marked verified.
     const { authorizeMutation, wireToUnverifiedMutation } = await import('@/services/mutationAuth')
@@ -1354,23 +1400,69 @@ export const useNetworkStore = defineStore('network', () => {
     return null
   }
 
+  /** `blake3:<hex>` or bare hex → bare 64-char lowercase hex, or null when malformed. */
+  function attachmentHashHex(contentHash: unknown): string | null {
+    if (typeof contentHash !== 'string') return null
+    const hex = contentHash.startsWith('blake3:') ? contentHash.slice('blake3:'.length) : contentHash
+    return /^[0-9a-f]{64}$/.test(hex) ? hex : null
+  }
+
+  // Seeding decisions per `peer|hash`, so a burst of chunk requests costs one lookup.
+  const ATTACHMENT_ACCESS_TTL_MS = 30_000
+  const attachmentAccess = new Map<string, { ok: boolean; at: number }>()
+
+  /**
+   * True when `peerId` may fetch `hashHex` from us: we and the peer share a
+   * server where the file is in use (a chat attachment, a member avatar or
+   * banner, or a server avatar; spec 12). Our own avatar and banner count as
+   * in use in every server we joined.
+   */
+  async function peerMayFetchAttachment(peerId: string, hashHex: string): Promise<boolean> {
+    const key = `${peerId}|${hashHex}`
+    const cached = attachmentAccess.get(key)
+    if (cached && Date.now() - cached.at < ATTACHMENT_ACCESS_TTL_MS) return cached.ok
+
+    const { useIdentityStore } = await import('./identityStore')
+    const { useServersStore } = await import('./serversStore')
+    const identityStore = useIdentityStore()
+    const serversStore  = useServersStore()
+    const found = await invoke<string[]>('attachment_server_ids', { contentHash: hashHex })
+    const serverIds = new Set(Array.isArray(found) ? found : [])
+    const own = [identityStore.avatarHash, identityStore.bannerHash].map(h => attachmentHashHex(h))
+    if (own.includes(hashHex)) serversStore.joinedServerIds.forEach(id => serverIds.add(id))
+    let ok = false
+    for (const serverId of serverIds) {
+      if (serversStore.joinedServerIds.includes(serverId) && await serversStore.isServerMember(serverId, peerId)) {
+        ok = true
+        break
+      }
+    }
+    if (attachmentAccess.size > 1000) attachmentAccess.clear()
+    attachmentAccess.set(key, { ok, at: Date.now() })
+    return ok
+  }
+
   /**
    * A peer is asking whether we have `contentHash`.
-   * Called for broadcast — send back `attachment_have` if we hold it.
+   * Called for broadcast — send back `attachment_have` if we hold it and the
+   * peer shares a server where it is in use.
    */
   async function handleAttachmentWant(fromUserId: string, msg: Record<string, unknown>) {
     const contentHash = msg.contentHash as string
-    if (!contentHash) return
+    const hashHex = attachmentHashHex(contentHash)
+    if (!hashHex) return
     // Relay policy: full attachments never travel over a TURN relay.
     if (isRelayed(fromUserId)) return
-    const hashHex = contentHash.replace('blake3:', '')
     const have = await invoke<boolean>('has_attachment', { contentHash: hashHex })
-    if (have) {
-      webrtcService.sendToPeer(fromUserId, {
-        type: 'attachment_have',
-        contentHash,
-      })
+    if (!have) return
+    if (!await peerMayFetchAttachment(fromUserId, hashHex)) {
+      logger.info('network', 'not offering', hashHex, 'to', fromUserId, '(no shared server uses it)')
+      return
     }
+    webrtcService.sendToPeer(fromUserId, {
+      type: 'attachment_have',
+      contentHash,
+    })
   }
 
   /**
@@ -1378,11 +1470,10 @@ export const useNetworkStore = defineStore('network', () => {
    * request missing chunks.
    */
   function handleAttachmentHave(fromUserId: string, msg: Record<string, unknown>) {
-    const contentHash = msg.contentHash as string
-    if (!contentHash) return
+    const hashHex = attachmentHashHex(msg.contentHash)
+    if (!hashHex) return
     // Relay policy: don't download from a peer we only reach through a relay.
     if (isRelayed(fromUserId)) return
-    const hashHex = contentHash.replace('blake3:', '')
     attachmentService.addSeeder(hashHex, fromUserId)
   }
 
@@ -1392,13 +1483,18 @@ export const useNetworkStore = defineStore('network', () => {
   async function handleAttachmentChunkRequest(fromUserId: string, msg: Record<string, unknown>) {
     const contentHash = msg.contentHash as string
     const indices = msg.chunkIndices as number[]
-    if (!contentHash || !Array.isArray(indices)) return
+    const hashHex = attachmentHashHex(contentHash)
+    if (!hashHex || !Array.isArray(indices)) return
     if (isRelayed(fromUserId)) {
       logger.info('network', 'refusing attachment chunks to relayed peer', fromUserId, '(relay policy)')
       return
     }
-    const hashHex = contentHash.replace('blake3:', '')
+    if (!await peerMayFetchAttachment(fromUserId, hashHex)) {
+      logger.warn('network', 'refusing attachment chunks of', hashHex, 'to', fromUserId, '(no shared server uses it)')
+      return
+    }
     for (const idx of indices) {
+      if (!Number.isInteger(idx) || idx < 0) continue
       const data = await attachmentService.readChunkForSeeding(hashHex, idx)
       if (data) {
         webrtcService.sendToPeer(fromUserId, {
@@ -1415,12 +1511,13 @@ export const useNetworkStore = defineStore('network', () => {
    * An inbound chunk for an ongoing download.
    */
   async function handleAttachmentChunk(msg: Record<string, unknown>) {
-    const contentHash = msg.contentHash as string
     const chunkIndex  = msg.chunkIndex  as number
     const data        = msg.data        as number[]
     const totalChunks = msg.totalChunks as number | undefined
-    if (!contentHash || typeof chunkIndex !== 'number' || !Array.isArray(data)) return
-    const hashHex = contentHash.replace('blake3:', '')
+    const hashHex = attachmentHashHex(msg.contentHash)
+    if (!hashHex || !Number.isInteger(chunkIndex) || chunkIndex < 0 || !Array.isArray(data)) return
+    // Only chunks of a download we started are written to disk.
+    if (!attachmentService.isDownloading(hashHex)) return
     // totalChunks may not be in the message (older clients) — fall back to 0 and let Rust work it out
     await attachmentService.receiveChunk(hashHex, chunkIndex, data, totalChunks ?? 0)
   }

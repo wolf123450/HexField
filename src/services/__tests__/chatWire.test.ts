@@ -6,7 +6,7 @@
 import { describe, it, expect, beforeAll } from 'vitest'
 import _sodium from 'libsodium-wrappers-sumo'
 import { CryptoService } from '@/services/cryptoService'
-import { buildChatEnvelopes, readChatAttachments } from '@/services/chatWire'
+import { buildChatEnvelopes, buildEditEnvelopes, openEditEnvelope, readChatAttachments } from '@/services/chatWire'
 import type { ChatWireMessage, EnvelopeTarget } from '@/services/chatWire'
 import { MESSAGE_PREVIEW_BUDGET_CHARS, PREVIEW_TARGET_BYTES, sanitizeAttachments } from '@/services/attachmentService'
 import type { Attachment, EncryptedEnvelope } from '@/types/core'
@@ -193,5 +193,61 @@ describe('frame budget', () => {
     // base64 of PREVIEW_TARGET_BYTES plus the data-URL header
     const encodedChars = Math.ceil(PREVIEW_TARGET_BYTES / 3) * 4 + 'data:image/webp;base64,'.length
     expect(encodedChars).toBeLessThanOrEqual(MESSAGE_PREVIEW_BUDGET_CHARS)
+  })
+})
+
+describe('edit envelopes', () => {
+  const secret = { newContent: 'fixed the typo', sig: 'c2lnbmF0dXJl' }
+
+  it('round-trips the text and signature for each recipient', () => {
+    const envs = overTheWire(buildEditEnvelopes(alice, secret, 'alice', targetsFor(['bob', bobDH], ['carol', carolDH])))
+    expect(openEditEnvelope(bob, envs, 'bob', aliceDH, aliceSign)).toEqual(secret)
+    expect(openEditEnvelope(carol, envs, 'carol', aliceDH, aliceSign)).toEqual(secret)
+  })
+
+  it('the envelopes carry neither the text nor the signature in plaintext', () => {
+    const wire = JSON.stringify(buildEditEnvelopes(alice, secret, 'alice', targetsFor(['bob', bobDH])))
+    expect(wire).not.toContain(secret.newContent)
+    expect(wire).not.toContain(secret.sig)
+  })
+
+  it('returns null for a user with no envelope', () => {
+    const envs = buildEditEnvelopes(alice, secret, 'alice', targetsFor(['bob', bobDH]))
+    expect(openEditEnvelope(carol, envs, 'carol', aliceDH, aliceSign)).toBeNull()
+  })
+
+  it('returns null when the envelope is not signed by the claimed author', () => {
+    const envs = buildEditEnvelopes(carol, secret, 'carol', targetsFor(['bob', bobDH]))
+    // Carol's envelope relabelled as Alice's: Alice's sign key does not verify it.
+    expect(openEditEnvelope(bob, envs, 'bob', aliceDH, aliceSign)).toBeNull()
+  })
+
+  it('returns null for tampered ciphertext and for non-array input', () => {
+    const [env] = buildEditEnvelopes(alice, secret, 'alice', targetsFor(['bob', bobDH]))
+    const tampered = { ...env, ciphertext: env.ciphertext.slice(0, -4) + 'AAAA' }
+    expect(openEditEnvelope(bob, [tampered], 'bob', aliceDH, aliceSign)).toBeNull()
+    expect(openEditEnvelope(bob, undefined, 'bob', aliceDH, aliceSign)).toBeNull()
+    expect(openEditEnvelope(bob, [null, 'x'], 'bob', aliceDH, aliceSign)).toBeNull()
+  })
+
+  it('skips an envelope for us that does not open and uses the next one', () => {
+    const good = buildEditEnvelopes(alice, secret, 'alice', targetsFor(['bob', bobDH]))
+    const toCarolKey = buildEditEnvelopes(alice, secret, 'alice', targetsFor(['bob', carolDH]))
+    expect(openEditEnvelope(bob, [...toCarolKey, ...good], 'bob', aliceDH, aliceSign)).toEqual(secret)
+  })
+
+  it('an edit to 20 recipients fits one data-channel frame', () => {
+    const targets = Array.from({ length: 20 }, (_, i) => ({ recipientId: `0190f0a0-0000-7000-8000-${String(i).padStart(12, '0')}`, dhKey: bobDH }))
+    const envelopes = buildEditEnvelopes(alice, { newContent: 'x'.repeat(200), sig: 'A'.repeat(88) }, 'alice', targets)
+    const wire = {
+      type: 'mutation', serverId: '0190f0a0-0000-7000-8000-000000000000',
+      mutation: {
+        id: '0190f0a0-0000-7000-8000-000000000001', type: 'edit', targetId: '0190f0a0-0000-7000-8000-000000000002',
+        channelId: '0190f0a0-0000-7000-8000-000000000003', authorId: '0190f0a0-0000-7000-8000-000000000004',
+        logicalTs: '1767225600000-000000', createdAt: '2026-01-01T00:00:00.000Z',
+      },
+      envelopes,
+    }
+    expect(JSON.stringify(wire).length).toBeLessThan(60_000)
   })
 })

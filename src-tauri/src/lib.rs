@@ -222,6 +222,7 @@ pub fn run() {
             // Attachments (Phase 5b)
             get_attachment_path,
             has_attachment,
+            attachment_server_ids,
             save_image,
             get_image_info,
             get_chunk_count,

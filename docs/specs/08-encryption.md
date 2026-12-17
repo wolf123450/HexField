@@ -99,7 +99,10 @@ networkStore.broadcastToServer(serverId, { type: 'chat_message', ..., envelopes,
 `edit`, `delete`) and `attachment_want` for a chat attachment go through
 `networkStore.broadcastToServer(serverId, ...)`: only connected peers that are members
 of that server receive them. This is the same set that receives an envelope, so
-non-members lose nothing they could read. Avatar/emoji `attachment_want` (no
+non-members lose nothing they could read. Typing indicators (`typing_start` /
+`typing_stop`) also go only to members of the channel's server; a channel that is in
+no known server sends nothing, and a received `typing_start` counts only if the sender
+is a member of the channel's server and we joined it. Avatar/emoji `attachment_want` (no
 `messageId`) and server-level mutations still go to every connected peer.
 
 **Receive check.** `receiveEncryptedMessage` accepts a message only if its `authorId`
@@ -173,9 +176,39 @@ previews, so the per-message preview budget went from 36 K to 27 K chars
 60 000 bytes.
 
 **Not covered yet.** History sync (`sync_push`) sends stored rows, including
-`raw_attachments` and `content`, as plaintext over the (DTLS-encrypted) data channel,
-and it does not check that the peer is a member of the channel's server. Edit
-`newContent` in mutations is also plaintext. Both are follow-up work.
+`raw_attachments`, `content` and edit `new_content`, as plaintext over the
+(DTLS-encrypted) data channel. It sends them only to peers who share the server
+(`syncService._sharesServer`). Encrypting sync rows end to end is follow-up work.
+
+### 4.2 Encrypted edits
+
+The new text of an `edit` mutation is as private as message content. On the live
+`mutation` wire message an edit has **no** `newContent` and **no** `sig`. The sender
+(`messagesStore.sendEditMutation`) signs the mutation as usual (§5), then encrypts
+`JSON.stringify({ newContent, sig })` with `encryptMessage` for the same targets as a
+chat message (each member's identity and device keys, plus our own):
+
+```typescript
+{ type: 'mutation', serverId, mutation: { id, type: 'edit', targetId, channelId, authorId, logicalTs, createdAt },
+  envelopes: EncryptedEnvelope[] }
+```
+
+The signature goes inside the envelope too: it covers the plaintext, so a clear `sig`
+would let anyone on the path confirm a guess of the text.
+
+The receiver (`networkStore.handleMutationMessage` → `messagesStore.openEditMutation`)
+looks up the author's keys in the member record of the wire `serverId` (device keys as
+a fallback), opens the first envelope for us that verifies, and puts `newContent` and
+`sig` back on the mutation. Plaintext `newContent`/`sig` on the wire are ignored. Then
+`authorizeMutation` runs as for any mutation, so the restored signature must verify.
+No envelope that opens → the edit is dropped. It is not stored, so history sync can
+still deliver it. The DB row keeps the plaintext `new_content` and `sig` (local data).
+
+There is no compatibility path: an old client's plaintext edit is rejected, and an old
+client cannot read a new edit. Code: `chatWire.ts` (`buildEditEnvelopes`,
+`openEditEnvelope`). Tests: `chatWire.test.ts` (round trip, wrong key, tamper, frame
+budget: an edit to 20 recipients stays under 60 000 bytes), `messagesStore.test.ts`,
+`networkStore.scope.test.ts`.
 
 ---
 

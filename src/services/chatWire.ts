@@ -95,3 +95,55 @@ function toAttachments(value: unknown): Attachment[] {
     (a): a is Attachment => a !== null && typeof a === 'object' && typeof a.id === 'string',
   ))
 }
+
+// ── Edit mutations (spec 08 §4.2) ─────────────────────────────────────────────
+
+/**
+ * The secret part of an `edit` mutation. On the live wire the new text and the
+ * mutation signature travel only inside per-recipient envelopes. The signature
+ * covers the plaintext, so sending it in clear would let anyone on the path
+ * confirm a guess of the text.
+ */
+export interface EditSecret {
+  newContent: string
+  sig:        string
+}
+
+/** Encrypt an edit's new text and signature for each target. */
+export function buildEditEnvelopes(
+  crypto: Pick<CryptoService, 'encryptMessage'>,
+  secret: EditSecret,
+  senderId: string,
+  targets: EnvelopeTarget[],
+): EncryptedEnvelope[] {
+  const plaintext = JSON.stringify({ newContent: secret.newContent, sig: secret.sig })
+  return targets.map(t => crypto.encryptMessage(plaintext, senderId, t.recipientId, t.dhKey))
+}
+
+/**
+ * Open the envelope for `myUserId`. Returns null when there is none for us, it
+ * fails verification by the sender's keys, or the payload is malformed.
+ */
+export function openEditEnvelope(
+  crypto: Pick<CryptoService, 'decryptMessage'>,
+  envelopes: unknown,
+  myUserId: string,
+  senderDHKey: string,
+  senderSignKey: string,
+): EditSecret | null {
+  if (!Array.isArray(envelopes)) return null
+  const mine = envelopes.filter(
+    (e): e is EncryptedEnvelope => e !== null && typeof e === 'object' && (e as EncryptedEnvelope).recipientId === myUserId,
+  )
+  for (const envelope of mine) {
+    const json = crypto.decryptMessage(envelope, senderDHKey, senderSignKey)
+    if (json === null) continue
+    try {
+      const parsed = JSON.parse(json) as Partial<EditSecret>
+      if (typeof parsed.newContent === 'string' && typeof parsed.sig === 'string') {
+        return { newContent: parsed.newContent, sig: parsed.sig }
+      }
+    } catch { /* malformed payload: try the next envelope */ }
+  }
+  return null
+}
