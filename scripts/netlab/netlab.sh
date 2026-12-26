@@ -25,13 +25,17 @@
 #              conntrack filtering (≈ port-restricted cone; typical home router)
 #   symmetric  MASQUERADE --random-fully — new external port per destination
 #              (≈ symmetric NAT / many CGNATs and corporate firewalls)
+#   udpblock   cone, but the firewall drops all UDP from the LAN (step 5)
+#   webonly    cone, but only TCP 443 gets out, plus the lab's hexfield-server
+#              port, which stands in for a server behind wss://…:443
+#              (≈ strict corporate / guest Wi-Fi)
 # --forward-host adds a TCP port forward on natA to the host's signal port,
 # standing in for a successful UPnP mapping or a manual port forward.
 #
 # Usage (needs root, iproute2, iptables, coturn):
-#   netlab.sh up [--nat-a cone|symmetric] [--nat-b cone|symmetric] [--forward-host] [--netem "<args>"] [--no-pub-route]
+#   netlab.sh up [--nat-a <type>] [--nat-b <type>] [--forward-host] [--netem "<args>"] [--no-pub-route]
 #   netlab.sh down
-#   netlab.sh case <name> <nat-a> <nat-b> <forward:yes|no> <ice:stun|turn|relay> <netem|-> <expect:pass|fail|any> [type:lan|direct|relay|-] [route|noroute] [signal:lan|rdv|manual] [event:flap|rebind|host-restart|-]
+#   netlab.sh case <name> <nat-a> <nat-b> <forward:yes|no> <ice:stun|turn|relay|turn-tcp|turns> <netem|-> <expect:pass|fail|any> [type:lan|direct|relay|-] [route|noroute] [signal:lan|rdv|manual] [event:flap|rebind|host-restart|-]
 #   netlab.sh matrix            # run the built-in case list, compare against expectations
 #
 # Signal column (how the joiner reaches the host for signaling):
@@ -93,11 +97,19 @@ link() { # link <nsA> <ifA> <addrA|-> <nsB> <ifB> <addrB>
 setup_nat() { # setup_nat <ns> <type>
   local ns=$1 type=$2 flags=""
   [[ $type == symmetric ]] && flags="--random-fully"
-  [[ $type == cone || $type == symmetric ]] || { log "unknown NAT type: $type"; exit 2; }
+  [[ $type == cone || $type == symmetric || $type == udpblock || $type == webonly ]] || { log "unknown NAT type: $type"; exit 2; }
   nsx "$ns" sysctl -qw net.ipv4.ip_forward=1
   nsx "$ns" iptables -t nat -A POSTROUTING -o wan -j MASQUERADE $flags
   # Stateful firewall: only replies (and explicit forwards) come in from the WAN.
   nsx "$ns" iptables -P FORWARD DROP
+  case $type in
+    udpblock) nsx "$ns" iptables -A FORWARD -i lan -o wan -p udp -j DROP ;;
+    webonly)
+      nsx "$ns" iptables -A FORWARD -i lan -o wan -m conntrack --ctstate NEW \
+        -p tcp -m multiport ! --dports 443,7700 -j DROP
+      nsx "$ns" iptables -A FORWARD -i lan -o wan ! -p tcp -j DROP
+      ;;
+  esac
   nsx "$ns" iptables -A FORWARD -i lan -o wan -j ACCEPT
   nsx "$ns" iptables -A FORWARD -i wan -o lan -m conntrack --ctstate ESTABLISHED,RELATED,DNAT -j ACCEPT
   # Drop unsolicited WAN traffic to the router itself, like real routers do.
@@ -173,13 +185,27 @@ cmd_up() {
     done
   fi
 
-  # STUN + TURN on the "internet".
-  nsx hf-pub turnserver -n --log-file=stdout --no-tls --no-dtls --no-cli \
+  # STUN + TURN on the "internet": UDP and TCP on 3478, TLS on 443.
+  make_cert
+  nsx hf-pub turnserver -n --log-file=stdout --no-dtls --no-cli \
+    --tls-listening-port=443 --cert="$OUT/tls/cert.pem" --pkey="$OUT/tls/key.pem" \
     --listening-ip=198.51.100.1 --relay-ip=198.51.100.1 \
     --lt-cred-mech --user="$TURN_USER:$TURN_PASS" --realm=netlab \
     --min-port=49152 --max-port=49400 ${COTURN_ARGS:-} >"$OUT/coturn.log" 2>&1 &
   sleep 1
   log "up: natA=$nat_a natB=$nat_b forward-host=$forward netem='${netem:-none}' pub-route=$pub_route"
+}
+
+# A throwaway self-signed certificate for coturn's TLS port. The probes trust it
+# through SSL_CERT_FILE (the OS trust store is not touched), so the `turns:` rows
+# run the app's real certificate check.
+make_cert() {
+  [[ -s $OUT/tls/cert.pem ]] && return 0
+  mkdir -p "$OUT/tls"
+  openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj "/CN=netlab" \
+    -addext "subjectAltName=IP:198.51.100.1" -addext "extendedKeyUsage=serverAuth" \
+    -addext "basicConstraints=critical,CA:FALSE" \
+    -keyout "$OUT/tls/key.pem" -out "$OUT/tls/cert.pem" 2>/dev/null
 }
 
 # wait_for <seconds> <file> <pattern>: wait until a line matching pattern appears.
@@ -249,13 +275,19 @@ cmd_case() { # see usage
   cmd_up "${up_args[@]}"
 
   # ice: stun = STUN only; turn = STUN + TURN (all candidate types, like the app);
-  #      relay = STUN + TURN with ICE restricted to relay candidates
+  #      relay = STUN + TURN with ICE restricted to relay candidates;
+  #      turn-tcp = turn plus TURN over TCP 3478; turns = turn plus TURN over TLS
+  #      on 443 (what hexfield-server hands out with Cloudflare)
   local ice_args=(--ice "stun:198.51.100.1:3478")
   case $ice in
     stun) ;;
-    turn | relay)
+    turn | relay | turn-tcp | turns)
       ice_args+=(--ice "turn:198.51.100.1:3478?transport=udp" --turn-user "$TURN_USER" --turn-pass "$TURN_PASS")
-      [[ $ice == relay ]] && ice_args+=(--relay-only)
+      case $ice in
+        relay) ice_args+=(--relay-only) ;;
+        turn-tcp) ice_args+=(--ice "turn:198.51.100.1:3478?transport=tcp") ;;
+        turns) ice_args+=(--ice "turns:198.51.100.1:443?transport=tcp") ;;
+      esac
       ;;
     *) log "unknown ice mode: $ice"; exit 2 ;;
   esac
@@ -278,6 +310,7 @@ cmd_case() { # see usage
   # every mode, like the app.
   local host_signal=(--listen-port "$SIGNAL_PORT") joiner_signal=(--connect "$endpoint" --peer host)
   local ready="listening"
+  export SSL_CERT_FILE="${LAB_CERT_FILE:-$OUT/tls/cert.pem}"
   case $signal in
     rdv)
       start_rendezvous "$name" || { cmd_down; return 1; }
@@ -358,7 +391,7 @@ cmd_case() { # see usage
 #                          patch, lab 20/20). cone-fwd-stun-lossy stays `any` (about 18/20):
 #                          webrtc-ice sends one STUN Binding request with no retransmit, so
 #                          a lost one leaves a peer without srflx (`ice`); rarer DTLS
-#                          final-flight loss (`sctp`, fixed in webrtc 0.17.4).
+#                          final-flight loss (`sctp`) is fixed since webrtc 0.17.5.
 #   *-turn (symmetric)   → direct ICE over mixed candidates, connect_ms ≈ 2 s,
 #                          relay_retry false (the selected pair is usually one
 #                          peer's host/srflx candidate to the other's relay)
@@ -377,6 +410,8 @@ cmd_case() { # see usage
 #                          long-run joiner, event mid-session; pass = echoes flow
 #                          again at the end. Results report reconnects,
 #                          ice_restarts and downtime_ms
+#   udpblock-* / web-only-* → networks that block UDP (step 5): only TURN over TCP
+#                          or TLS (turns: on 443) gets through; UDP TURN fails
 CASES=(
   "cone-fwd-stun             cone      cone      yes stun  -                         pass direct"
   "cone-nofwd-stun           cone      cone      no  stun  -                         fail -"
@@ -399,6 +434,10 @@ CASES=(
   "symA-coneB-fwd-turn-rebind symmetric cone     yes turn  -                         pass relay  route lan rebind"
   "symA-symB-fwd-relay-rebind symmetric symmetric yes relay -                        pass relay  route lan rebind"
   "cone-fwd-stun-host-restart cone     cone      yes stun  -                         pass direct route lan host-restart"
+  "udpblock-fwd-turn         cone      udpblock  yes turn  -                         fail -"
+  "udpblock-fwd-turn-tcp     cone      udpblock  yes turn-tcp -                      pass relay"
+  "web-only-rdv-turns        cone      webonly   no  turns -                         pass relay  route rdv"
+  "web-only-both-rdv-turns   webonly   webonly   no  turns -                         pass relay  route rdv"
 )
 
 cmd_matrix() {

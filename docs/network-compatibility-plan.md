@@ -22,7 +22,7 @@ optional, and the app always tries the direct path first.
 | TURN, relay-only, symmetric ↔ symmetric | ✅ ~2.1 s | Proves the relay path works |
 | TURN, all candidate types, symmetric NAT | ✅ ~2.1 s (after 3b) | Was a lab artifact (3b). If the TURN server stops relaying, the offerer retries relay-only after 15 s (3a, ~17 s) |
 | Cone ↔ cone at 3% loss / relay at 2% loss | ⚠️ cone 3% loss flaky (18/20, connect stage); relay 2% loss ✅ (20/20, 6a) | webrtc-ice sends one STUN Binding request per server (no retransmit), so a lost one leaves a peer without a srflx candidate (`ice`); rarer DTLS final-flight loss (`sctp`). SCTP SACK desync and delayed-ack bugs patched in 6a |
-| UDP blocked (corporate / guest Wi-Fi) | ❌ (not in lab yet) | webrtc-rs 0.17 TURN client is UDP-only; TCP/TLS are TODOs in `webrtc-ice/src/agent/agent_gather.rs` |
+| UDP blocked (corporate / guest Wi-Fi) | ✅ ~2.1 s (TURN over TCP), ~7 s via rendezvous with only TCP 443 (step 5) | TURN over TCP/TLS since webrtc 0.17.5. Needs a TURN server with a `turns:` URL on port 443 |
 
 ## Connection ladder after this plan
 
@@ -33,7 +33,7 @@ The app tries each rung in order and stops at the first one that works:
 3. **Manual code exchange**: offer/answer codes pasted by the users; no server (step 1b)
 4. **Rendezvous signaling**: offer/answer via the rendezvous server (step 1)
 5. **TURN relay**: relayed over UDP for symmetric NAT / CGNAT (steps 2–3); text, sync and image previews only (Relay policy)
-6. **WebSocket relay over TLS on port 443**: last resort for UDP-blocked networks (step 5); same limits
+6. **TURN over TLS on port 443** (`turns:`): last resort for UDP-blocked networks (step 5); same limits
 
 Rungs 1–3 need no server. Rungs 4–6 need a rendezvous server and a TURN server.
 We run a default instance of each (see [Default infrastructure](#default-infrastructure)),
@@ -54,7 +54,7 @@ before any public deployment.
 
 ## Relay policy
 
-Traffic over **our** relays (TURN, and the step 5 WebSocket relay) is limited
+Traffic over **our** relays (TURN over UDP, TCP or TLS) is limited
 to lightweight data:
 
 | Over the relay | Allowed? |
@@ -410,9 +410,27 @@ after 25 s (`RELAY_ICE_DISCONNECTED`); no peer-relay signaling path.
 
 *Fixes:* corporate and guest networks that allow only TCP 80/443.
 
-- webrtc-rs 0.17 cannot use TURN over TCP or TLS (see the table above), so TURN
-  can't help here. Options:
-  - **(a, recommended)** A WebSocket relay over `wss://…:443` through the
+> **Done with TURN over TCP/TLS, no WebSocket relay.** webrtc 0.17.4 added it
+> (webrtc-rs#976); the app is on 0.17.5.
+> - `sanitize_ice_servers` accepts `turn:…?transport=tcp` and `turns:` (TCP). It
+>   drops `turns:…?transport=udp` (DTLS, not implemented).
+> - `turns:` certificates are checked against the OS trust store
+>   (`turn_tls_config` in `webrtc_manager.rs`), so a company CA on the machine
+>   works. An untrusted certificate is refused (checked in the lab).
+> - `hexfield-server` already hands out Cloudflare's `turns:` URL on 443. For
+>   coturn, `HEXFIELD_TURN_URL` now takes several URLs separated by commas.
+> - webrtc-ice ranks TCP and TLS relay candidates below UDP ones, so UDP is used
+>   where it works.
+> - Lab (3/3 each): `udpblock-fwd-turn` fails (UDP TURN only),
+>   `udpblock-fwd-turn-tcp`, `web-only-rdv-turns` and `web-only-both-rdv-turns`
+>   (only TCP 443 and the rendezvous port leave the network) pass as `relay`.
+> - Not covered: networks that allow the web only through an explicit HTTP proxy,
+>   and firewalls that block TLS that is not HTTP.
+
+The options considered before 0.17.4:
+
+- webrtc-rs 0.17.1 could not use TURN over TCP or TLS. Options:
+  - (a) A WebSocket relay over `wss://…:443` through the
     rendezvous server as a last-resort transport for data-channel payloads.
     Messages are already end-to-end encrypted (spec 08), so the server relays
     ciphertext. Same limits as TURN (see Relay policy): text, presence, sync
@@ -420,8 +438,6 @@ after 25 s (`RELAY_ICE_DISCONNECTED`); no peer-relay signaling path.
   - (b) Contribute TURN-over-TCP/TLS to webrtc-rs.
   - (c) Use the WebView's native WebRTC on platforms that have it
     (WebView2 / WKWebView), which supports TURN over TLS.
-- Lab: row `udp-blocked` (iptables drops UDP except DNS on `hf-natB`). Expect
-  `fail` until the relay exists, then `pass` with `transport: ws-relay`.
 
 ### 6. Behaviour under impairment
 
@@ -434,7 +450,7 @@ signaling all ride on the data channel, and it stalls at 2–3% loss today.
 > spurious T3-rtx timeouts). `symA-symB-fwd-relay-loss` is now `pass`.
 > `cone-fwd-stun-lossy` stays `any`: its failures are connect-stage, caused
 > by webrtc-ice (one STUN Binding request, no retransmit) and, more rarely, by
-> DTLS (fixed upstream in 0.17.3). Details below.
+> DTLS (fixed by the bump to 0.17.5). Details below.
 
 - **Root cause (confirmed by reading `webrtc-sctp` 0.17.1 source and by a
   controlled lab trigger):** `AssociationInternal::process_selective_ack` in
@@ -522,14 +538,14 @@ signaling all ride on the data channel, and it stalls at 2–3% loss today.
   (`PATCHES.md`, "Second fix"); three timer unit tests fail on the old code.
   Lab, same link, 30 pings 500 ms apart, 5 runs per build: **before 14
   (joiner) / 13 (host) T3 timeouts and 2 RTT samples in every run; after 0 / 0
-  and 28–29 samples in every run.** Upstream `v0.17.x` (0.17.4) still has the
+  and 28–29 samples in every run.** Upstream `v0.17.x` (0.17.5) still has the
   bug; PR text in [`upstream/webrtc-sctp-sack.md`](upstream/webrtc-sctp-sack.md).
 - **`cone-fwd-stun-lossy` connect-stage failures (root causes found, not
   fixed here).** Lab runs in private namespaces (README recipe), N=20 per
   build: **18/20** with this patch, **19/20** with an experimental build on
   webrtc 0.17.4 (same two sctp fixes re-applied). CI since the first patch:
   18/20. Every failure was at stage `ice`.
-  - `ice`: webrtc-ice 0.17.1 (and 0.17.4) `stun_request` sends **one** STUN
+  - `ice`: webrtc-ice (0.17.1 to 0.17.5) `stun_request` sends **one** STUN
     Binding request per STUN server and waits 5 s, with no retransmission
     (RFC 8489 §6.2.1 asks for 7 tries). At 3% loss each way about 6% of
     gathers lose the request or the reply. That peer then has only its private
@@ -547,10 +563,10 @@ signaling all ride on the data channel, and it stalls at 2–3% loss today.
     `Connected` and the host stayed `Connecting` — the DTLS side that sent the
     final flight finished, and when that flight was lost the peer's
     retransmissions were ignored. This is webrtc-rs#921, fixed in `dtls`
-    0.17.3 (in webrtc 0.17.4). Bumping `webrtc` to 0.17.4 needs the sctp patch
-    re-vendored for 0.17.4: it applies cleanly; the bad-SACK test helper needs
-    `mtu: 0` in its `Config` (0.17.4 crate tests: 143 pass, same 2 fuzz
-    failures). 0.17.4 also adds TURN over TCP/TLS (#976, relevant to step 5).
+    0.17.3. **Fixed here:** the app is on webrtc 0.17.5, with the sctp patch
+    re-applied (`PATCHES.md`). Lab, `cone-fwd-stun-lossy`, 40 runs per build side by
+    side: 0.17.5 34/40, 0.17.1 33/40. All 6 failures on 0.17.5 were at `ice`
+    with one srflx gather timeout. `symA-symB-fwd-relay-loss` 10/10 on 0.17.5.
 - **Relay row flipped to `pass`.** `symA-symB-fwd-relay-loss`: CI 20/20 in
   every NAT-matrix run since the SACK patch merged (20 runs, 2026-09-27 to
   2026-12-14); lab with this patch 20/20 (private namespaces) and 9/9 (shared
@@ -562,7 +578,7 @@ signaling all ride on the data channel, and it stalls at 2–3% loss today.
   instance recipe (another coturn realm) for parallel runs.
 - Done when `cone-fwd-stun-lossy` passes 20 of 20 and is switched from `any`
   back to `pass`: needs the STUN retransmit (or a second STUN server in the
-  row) and the 0.17.4 DTLS fix.
+  row).
 
 **6b. Media.**
 - Probe: send a synthetic Opus audio track (and optionally video) and report

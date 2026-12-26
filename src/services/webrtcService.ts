@@ -161,8 +161,8 @@ export class WebRTCService {
 
   /**
    * Set the STUN/TURN servers the Rust WebRTCManager uses for new connections.
-   * Rust drops entries webrtc-rs cannot use (`turns:`, TCP TURN, TURN without
-   * credentials) and falls back to public STUN when nothing usable remains.
+   * Rust drops entries webrtc-rs cannot use (TURN without credentials,
+   * `turns:` over UDP) and falls back to public STUN when nothing usable remains.
    */
   async setIceServers(servers: RTCIceServer[]): Promise<void> {
     await invoke('webrtc_set_ice_servers', {

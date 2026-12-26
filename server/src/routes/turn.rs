@@ -116,7 +116,7 @@ fn coturn_credentials(config: &Config, user_id: &str) -> Result<TurnCredentials,
     mac.update(username.as_bytes());
     let credential = STANDARD.encode(mac.finalize().into_bytes());
     Ok(TurnCredentials {
-        urls: vec![config.turn_url.clone()], username, credential, ttl: config.turn_ttl,
+        urls: config.turn_urls(), username, credential, ttl: config.turn_ttl,
     })
 }
 
@@ -172,5 +172,20 @@ mod tests {
         mac.update(creds.username.as_bytes());
         assert_eq!(creds.credential, STANDARD.encode(mac.finalize().into_bytes()));
         assert_eq!(creds.urls, vec!["turn:t.example:3478".to_string()]);
+    }
+
+    #[test]
+    fn coturn_accepts_several_urls() {
+        use clap::Parser;
+        let config = Config::parse_from([
+            "hexfield-server", "--turn-secret", "s3cret",
+            "--turn-url", "turn:t.example:3478, turns:t.example:443?transport=tcp,",
+        ]);
+        assert!(config.has_turn());
+        assert_eq!(
+            coturn_credentials(&config, "alice").unwrap().urls,
+            vec!["turn:t.example:3478".to_string(), "turns:t.example:443?transport=tcp".to_string()],
+        );
+        assert!(!Config::parse_from(["hexfield-server", "--turn-secret", "s", "--turn-url", " , "]).has_turn());
     }
 }

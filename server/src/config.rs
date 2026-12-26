@@ -9,6 +9,8 @@ pub struct Config {
     pub port: u16,
     #[arg(long, env = "HEXFIELD_DB_PATH", default_value = "hexfield-server.db")]
     pub db_path: String,
+    /// coturn URL, or several separated by commas (for example UDP, plus
+    /// `turns:` on port 443 for networks that block UDP).
     #[arg(long, env = "HEXFIELD_TURN_URL", default_value = "")]
     pub turn_url: String,
     #[arg(long, env = "HEXFIELD_TURN_SECRET", default_value = "")]
@@ -39,7 +41,10 @@ pub struct Config {
 
 impl Config {
     pub fn parse_from_env() -> Self { Config::parse() }
-    pub fn has_turn(&self) -> bool { !self.turn_url.is_empty() && !self.turn_secret.is_empty() }
+    pub fn has_turn(&self) -> bool { !self.turn_urls().is_empty() && !self.turn_secret.is_empty() }
+    pub fn turn_urls(&self) -> Vec<String> {
+        self.turn_url.split(',').map(str::trim).filter(|u| !u.is_empty()).map(String::from).collect()
+    }
     pub fn has_cloudflare_turn(&self) -> bool {
         !self.cf_turn_key_id.is_empty() && !self.cf_turn_api_token.is_empty()
     }

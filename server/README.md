@@ -52,7 +52,7 @@ All options available as CLI flags or environment variables:
 | `--host` | `HEXFIELD_HOST` | `0.0.0.0` | Bind address |
 | `--port` | `HEXFIELD_PORT` | `7700` | Bind port |
 | `--db-path` | `HEXFIELD_DB_PATH` | `hexfield-server.db` | SQLite database path |
-| `--turn-url` | `HEXFIELD_TURN_URL` | *(empty)* | TURN server URL (e.g. `turn:turn.example.com:3478`) |
+| `--turn-url` | `HEXFIELD_TURN_URL` | *(empty)* | TURN server URL, or several separated by commas (e.g. `turn:turn.example.com:3478,turns:turn.example.com:443?transport=tcp`). Add the `turns:` URL on port 443 for clients on networks that block UDP; its certificate must be trusted by the client OS |
 | `--turn-secret` | `HEXFIELD_TURN_SECRET` | *(empty)* | TURN shared secret for HMAC credential generation |
 | `--cf-turn-key-id` | `HEXFIELD_CF_TURN_KEY_ID` | *(empty)* | Cloudflare Realtime TURN key ID. With the API token set, Cloudflare is used instead of coturn |
 | `--cf-turn-api-token` | `HEXFIELD_CF_TURN_API_TOKEN` | *(empty)* | Cloudflare Realtime TURN key API token (keep secret) |
@@ -192,7 +192,7 @@ Requires `Authorization: Bearer <token>`, so only authenticated users can mint (
 - coturn backend: `username` is `expiry:userId` (the token's user) and `credential` is the HMAC-SHA1 of it with the shared secret.
 - `401` without a valid session token; `503` when neither backend is configured; `502` when Cloudflare's API fails.
 
-Clients refresh credentials at 80% of `ttl`. The HexField client (webrtc-rs 0.17) only uses UDP `turn:` URLs; `turns:`/TCP entries are ignored.
+Clients refresh credentials at 80% of `ttl`. The HexField client (0.2.17 and later) uses `turn:` over UDP and TCP and `turns:` over TCP (TLS). It ignores `turns:…?transport=udp` (DTLS).
 
 ### WebSocket
 

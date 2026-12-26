@@ -2736,6 +2736,7 @@ dependencies = [
  "rusqlite",
  "rusqlite_migration",
  "rustls",
+ "rustls-platform-verifier",
  "serde",
  "serde_json",
  "tauri",
