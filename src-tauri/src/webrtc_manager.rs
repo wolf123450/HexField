@@ -44,7 +44,9 @@ use webrtc::peer_connection::signaling_state::RTCSignalingState;
 use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::rtp_transceiver::rtp_codec::{RTCRtpCodecCapability, RTPCodecType};
 use webrtc::rtp_transceiver::rtp_receiver::RTCRtpReceiver;
+use webrtc::rtp_transceiver::rtp_sender::RTCRtpSender;
 use webrtc::rtp_transceiver::RTCRtpTransceiver;
+use webrtc::stats::StatsReportType;
 use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 use webrtc::track::track_local::TrackLocal;
 use webrtc::track::track_remote::TrackRemote;
@@ -55,6 +57,7 @@ use rtp::codecs::h264::H264Packet;
 use rtp::packetizer::Depacketizer;
 
 use crate::media_manager::MediaManager;
+use crate::rtp_stats::RtpReceiveStats;
 
 // ── Event payload types ─────────────────────────────────────────────────────
 
@@ -431,6 +434,56 @@ fn is_new_remote_session(current_remote_sdp: Option<&str>, offer_sdp: &str) -> b
     }
 }
 
+/// What RTCP says about the audio this side sends to a peer.
+#[derive(Debug, Clone, Default)]
+pub struct AudioSendStats {
+    pub packets_sent: u64,
+    /// Packets the peer reported missing.
+    pub packets_lost: i64,
+    /// Round-trip time from the peer's last receiver report, if one arrived.
+    pub rtt_ms: Option<f64>,
+}
+
+/// Read a sender's RTCP until the sender stops. webrtc-rs processes incoming
+/// RTCP (receiver reports: loss and round-trip time) only while someone reads it.
+///
+/// Audio only: reading it for video would also start answering NACKs, and the
+/// video receive path does not put retransmitted packets back in order yet.
+fn read_sender_rtcp(sender: Arc<RTCRtpSender>) {
+    tokio::spawn(async move { while sender.read_rtcp().await.is_ok() {} });
+}
+
+/// Read a receiver's RTCP until the receiver stops. The sender reports are what
+/// lets our receiver reports carry the timestamps for the peer's round-trip time.
+fn read_receiver_rtcp(receiver: Arc<RTCRtpReceiver>) {
+    tokio::spawn(async move { while receiver.read_rtcp().await.is_ok() {} });
+}
+
+/// How often (in packets) a headless sink gets `media_audio_stats`: 0.5 s of audio.
+const HEADLESS_STATS_EVERY: u64 = 25;
+
+/// Headless stand-in for playback: consume the track and report how it arrives.
+async fn measure_remote_audio(track: Arc<TrackRemote>, peer_id: String, app: SharedSink) {
+    let mut stats = RtpReceiveStats::new(track.codec().capability.clock_rate);
+    while let Ok((pkt, _attr)) = track.read_rtp().await {
+        stats.record(pkt.header.sequence_number, pkt.header.timestamp, std::time::Instant::now());
+        if stats.received() % HEADLESS_STATS_EVERY == 0 {
+            let _ = app.emit(
+                "media_audio_stats",
+                serde_json::json!({
+                    "userId": peer_id,
+                    "received": stats.received(),
+                    "expected": stats.expected(),
+                    "lossPct": stats.loss_pct(),
+                    "jitterMs": stats.jitter_ms(),
+                    "maxGapMs": stats.max_gap_ms(),
+                }),
+            );
+        }
+    }
+    log::debug!("[webrtc] audio track from {peer_id} ended");
+}
+
 impl WebRTCManager {
     pub fn new() -> Self {
         WebRTCManager {
@@ -659,7 +712,7 @@ impl WebRTCManager {
         let media_mgr = media_manager.clone();
         pc.on_track(Box::new(
             move |track: Arc<TrackRemote>,
-                  _receiver: Arc<RTCRtpReceiver>,
+                  receiver: Arc<RTCRtpReceiver>,
                   _transceiver: Arc<RTCRtpTransceiver>| {
                 let app2 = app_track.clone();
                 let pid2 = pid_track.clone();
@@ -687,9 +740,10 @@ impl WebRTCManager {
                 );
 
                 if kind == "audio" {
-                    // Audio playback needs the Tauri handle; headless sinks ignore remote audio.
+                    read_receiver_rtcp(receiver);
+                    // Audio playback needs the Tauri handle; headless sinks only measure it.
                     let Some(app3) = app2.app_handle() else {
-                        log::debug!("[webrtc] no app handle — ignoring remote audio from {pid2}");
+                        tokio::spawn(measure_remote_audio(track, pid2, app2));
                         return Box::pin(async {});
                     };
                     let pid3 = pid2.clone();
@@ -1578,6 +1632,26 @@ impl WebRTCManager {
         self.connection_type(peer_id).await != Some(ConnectionType::Relay)
     }
 
+    /// RTCP view of the audio sent to `peer_id`; `None` when none is being sent.
+    pub async fn audio_send_stats(&self, peer_id: &str) -> Option<AudioSendStats> {
+        let pc = self.peers.lock().await.get(peer_id)?.pc.clone();
+        let mut out = None;
+        for report in pc.get_stats().await.reports.into_values() {
+            match report {
+                StatsReportType::OutboundRTP(s) if s.kind == "audio" => {
+                    out.get_or_insert_with(AudioSendStats::default).packets_sent = s.packets_sent;
+                }
+                StatsReportType::RemoteInboundRTP(s) if s.kind == "audio" => {
+                    let stats = out.get_or_insert_with(AudioSendStats::default);
+                    stats.packets_lost = s.packets_lost;
+                    stats.rtt_ms = s.round_trip_time;
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
     /// Returns user IDs of peers whose data channel is open.
     pub async fn get_connected_peers(&self) -> Vec<String> {
         let peers = self.peers.lock().await;
@@ -1618,11 +1692,12 @@ impl WebRTCManager {
             }
             // Add the track to this peer connection
             let track_local: Arc<dyn TrackLocal + Send + Sync> = track.clone();
-            entry
+            let sender = entry
                 .pc
                 .add_track(track_local)
                 .await
                 .map_err(|e| format!("add_track to {peer_id}: {e}"))?;
+            read_sender_rtcp(sender);
 
             // Store a clone in the entry
             *entry.audio_track.lock().await = Some(track.clone());
@@ -1707,8 +1782,9 @@ impl WebRTCManager {
             if this_audio.is_none() {
                 drop(this_audio);
                 let track_local: Arc<dyn TrackLocal + Send + Sync> = track.clone();
-                entry.pc.add_track(track_local).await
+                let sender = entry.pc.add_track(track_local).await
                     .map_err(|e| format!("add_track audio to {peer_id}: {e}"))?;
+                read_sender_rtcp(sender);
                 *entry.audio_track.lock().await = Some(track);
                 needs_reneg = true;
             }

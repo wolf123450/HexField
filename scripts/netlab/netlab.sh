@@ -35,7 +35,7 @@
 # Usage (needs root, iproute2, iptables, coturn):
 #   netlab.sh up [--nat-a <type>] [--nat-b <type>] [--forward-host] [--netem "<args>"] [--no-pub-route]
 #   netlab.sh down
-#   netlab.sh case <name> <nat-a> <nat-b> <forward:yes|no> <ice:stun|turn|relay|turn-tcp|turns> <netem|-> <expect:pass|fail|any> [type:lan|direct|relay|-] [route|noroute] [signal:lan|rdv|manual] [event:flap|rebind|host-restart|-]
+#   netlab.sh case <name> <nat-a> <nat-b> <forward:yes|no> <ice:stun|turn|relay|turn-tcp|turns> <netem|-> <expect:pass|fail|any> [type:lan|direct|relay|-] [route|noroute] [signal:lan|rdv|manual] [event:flap|rebind|host-restart|voice:<loss%>:<jitter ms>:<rtt ms>|-]
 #   netlab.sh matrix            # run the built-in case list, compare against expectations
 #
 # Signal column (how the joiner reaches the host for signaling):
@@ -69,6 +69,12 @@
 #                 plan's `conntrack -F` would need the conntrack tool and also
 #                 flushes the TCP entries
 #   host-restart  the host probe is killed and relaunched 3 s later
+#
+# Voice rows (plan step 6b) put `voice:<loss%>:<jitter ms>:<rtt ms>` in the event
+# column: after the echoes both sides send synthetic Opus for VOICE_SECS (default
+# 30), and the row fails when either direction exceeds a limit. netem applies per
+# link, and a packet crosses two links each way: `delay 75ms loss 1%` gives
+# 150 ms and about 2% loss one way.
 
 set -euo pipefail
 
@@ -292,6 +298,17 @@ cmd_case() { # see usage
     *) log "unknown ice mode: $ice"; exit 2 ;;
   esac
 
+  local voice_args=()
+  if [[ $event == voice:* ]]; then
+    local max_loss max_jitter max_rtt
+    IFS=: read -r _ max_loss max_jitter max_rtt <<<"$event"
+    # A second STUN query (the app has several servers too): webrtc-ice sends each
+    # one once, and these rows judge voice, not whether that packet survived.
+    ice_args+=(--ice "stun:198.51.100.1:3478")
+    voice_args=(--media-secs "${VOICE_SECS:-30}" --max-loss-pct "$max_loss" --max-jitter-ms "$max_jitter" --max-media-rtt-ms "$max_rtt")
+    event=-
+  fi
+
   # The invite gives the host's WAN address only when a port forward exists;
   # otherwise the joiner is left with the host's LAN address (what JoinView tries).
   local endpoint="10.0.1.2:$SIGNAL_PORT"
@@ -339,7 +356,7 @@ cmd_case() { # see usage
   local joiner_env=()
   # shellcheck disable=SC2206
   [[ -n ${JOINER_ENV:-} ]] && joiner_env=(env $JOINER_ENV)
-  local echo_args=(--pings 20)
+  local echo_args=(--pings 20 "${voice_args[@]}")
   [[ $event != - ]] && echo_args=(--duration "${RECOVERY_SECS:-60}" --ping-interval-ms 1000)
   local result code=0
   if [[ $event == - ]]; then
@@ -410,6 +427,7 @@ cmd_case() { # see usage
 #                          long-run joiner, event mid-session; pass = echoes flow
 #                          again at the end. Results report reconnects,
 #                          ice_restarts and downtime_ms
+#   *-voice-*            → voice quality limits (step 6b); see "Voice rows" above
 #   udpblock-* / web-only-* → networks that block UDP (step 5): only TURN over TCP
 #                          or TLS (turns: on 443) gets through; UDP TURN fails
 CASES=(
@@ -434,6 +452,9 @@ CASES=(
   "symA-coneB-fwd-turn-rebind symmetric cone     yes turn  -                         pass relay  route lan rebind"
   "symA-symB-fwd-relay-rebind symmetric symmetric yes relay -                        pass relay  route lan rebind"
   "cone-fwd-stun-host-restart cone     cone      yes stun  -                         pass direct route lan host-restart"
+  "cone-fwd-voice            cone      cone      yes stun  -                         pass direct route lan voice:0.5:10:50"
+  "cone-fwd-voice-lossy      cone      cone      yes stun  delay_75ms_10ms_loss_1%   pass direct route lan voice:5:30:400"
+  "cone-fwd-voice-slow       cone      cone      yes stun  delay_40ms_rate_512kbit   pass direct route lan voice:1:15:250"
   "udpblock-fwd-turn         cone      udpblock  yes turn  -                         fail -"
   "udpblock-fwd-turn-tcp     cone      udpblock  yes turn-tcp -                      pass relay"
   "web-only-rdv-turns        cone      webonly   no  turns -                         pass relay  route rdv"
@@ -469,6 +490,7 @@ write_summary() {
       ms=$(jq -r '.connect_ms // .stage // "-"' <<<"$json" 2>/dev/null || echo -)
       # Event rows: append downtime and how the connection recovered.
       ms+=$(jq -r 'if .duration_s then " (down \(.downtime_ms) ms, \(.ice_restarts) ICE restarts, \(.reconnects) reconnects)" else "" end' <<<"$json" 2>/dev/null || true)
+      ms+=$(jq -r 'if .media then " (voice " + ([.media.up, .media.down] | map("\(.loss_pct)% loss, \(.jitter_ms) ms jitter, \(.rtt_ms) ms RTT") | join(" / ")) + ")" else "" end' <<<"$json" 2>/dev/null || true)
       rtt=$(jq -r '.rtt_ms_avg // "-"' <<<"$json" 2>/dev/null || echo -)
       echo "| $mark | $name | $nat | $fwd | $ice | ${netem//_/ } | $expect | $got | $cand | $ms | $rtt |"
     done <"$OUT/results.tsv"

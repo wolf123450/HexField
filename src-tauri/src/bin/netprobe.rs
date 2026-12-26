@@ -26,6 +26,12 @@
 //! The joiner prints one JSON result line on stdout and exits 0 when the data
 //! channel opened and every ping was echoed, 1 otherwise.
 //!
+//! Voice mode (plan step 6b): `--media-secs <s>` adds an Opus track after the
+//! echo stage, as joining a voice channel does; the host answers with its own.
+//! `media.up` / `media.down` report loss and jitter as received, and the round
+//! trip from RTCP. `--max-loss-pct`, `--max-jitter-ms` and `--max-media-rtt-ms`
+//! turn them into pass/fail.
+//!
 //! Long-run mode (plan step 4): `--duration <s>` pings every
 //! `--ping-interval-ms` (default 1000) for that long and recovers like the app:
 //! the manager restarts ICE on its own, and the probe reconnects (re-dialing
@@ -49,6 +55,8 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
 use webrtc::ice_transport::ice_server::RTCIceServer;
+use webrtc::media::Sample;
+use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 
 const USAGE: &str = "\
 Usage: hexfield-netprobe --id <userId> [options]
@@ -82,6 +90,11 @@ Usage: hexfield-netprobe --id <userId> [options]
                          Not with a manual exchange (it cannot re-signal)
   --reconnect-after-secs <n> Long-run mode: reconnect after n s without an echo
                          (default 25, the app's heartbeat timeout)
+  --media-secs <s>       Joiner: after the echo stage, exchange synthetic voice with
+                         the host for s seconds. Not with --duration
+  --max-loss-pct <p>     Voice: fail above this packet loss, either direction (default 100)
+  --max-jitter-ms <n>    Voice: fail above this jitter, either direction (default no limit)
+  --max-media-rtt-ms <n> Voice: fail above this RTCP round-trip time (default no limit)
   --timeout-secs <n>     Joiner: give up connecting after n s (default 30).
                          Host: exit after n s (default 0 = run until killed)
   --no-relay-retry       Do not re-offer relay-only when the first attempt stalls
@@ -110,6 +123,8 @@ struct Args {
     timeout_secs: Option<u64>,
     duration_secs: Option<u64>,
     reconnect_after_secs: u64,
+    media_secs: Option<u64>,
+    media_limits: MediaLimits,
     relay_only: bool,
     expect_type: Option<String>,
     no_relay_retry: bool,
@@ -139,6 +154,8 @@ fn parse_args() -> Result<Args, String> {
         timeout_secs: None,
         duration_secs: None,
         reconnect_after_secs: 25,
+        media_secs: None,
+        media_limits: MediaLimits::default(),
         relay_only: false,
         expect_type: None,
         no_relay_retry: false,
@@ -192,6 +209,21 @@ fn parse_args() -> Result<Args, String> {
                 args.reconnect_after_secs =
                     value("--reconnect-after-secs")?.parse().map_err(|e| format!("--reconnect-after-secs: {e}"))?
             }
+            "--media-secs" => {
+                args.media_secs = Some(value("--media-secs")?.parse().map_err(|e| format!("--media-secs: {e}"))?)
+            }
+            "--max-loss-pct" => {
+                args.media_limits.loss_pct =
+                    value("--max-loss-pct")?.parse().map_err(|e| format!("--max-loss-pct: {e}"))?
+            }
+            "--max-jitter-ms" => {
+                args.media_limits.jitter_ms =
+                    value("--max-jitter-ms")?.parse().map_err(|e| format!("--max-jitter-ms: {e}"))?
+            }
+            "--max-media-rtt-ms" => {
+                args.media_limits.rtt_ms =
+                    value("--max-media-rtt-ms")?.parse().map_err(|e| format!("--max-media-rtt-ms: {e}"))?
+            }
             "--relay-only" => args.relay_only = true,
             "--expect-type" => {
                 let t = value("--expect-type")?;
@@ -229,6 +261,9 @@ fn validate(args: &Args) -> Result<(), String> {
     }
     if args.offer_in.is_some() != args.answer_out.is_some() {
         return Err("--offer-in and --answer-out must be given together".into());
+    }
+    if args.media_secs.is_some() && args.duration_secs.is_some() {
+        return Err("--media-secs and --duration are separate modes; give one".into());
     }
     let manual_host = args.offer_out.is_some();
     let manual_joiner = args.offer_in.is_some();
@@ -318,6 +353,8 @@ enum ProbeEvent {
     RendezvousState(String),
     /// The rendezvous server says this user is not connected to it.
     PeerUnavailable(String),
+    /// The host's side of the voice exchange (`probe_media_report`).
+    MediaReport(Value),
 }
 
 struct Probe {
@@ -333,9 +370,50 @@ struct Probe {
     relay_retried: bool,
     /// ICE restart offers the manager sent (`webrtc_ice_restart`).
     ice_restarts: u32,
+    /// Latest `media_audio_stats`: how the peer's voice arrives here.
+    audio_rx: Option<Value>,
+    /// Synthetic voice being sent (joiner: `--media-secs`; host: in reply).
+    voice: Option<tokio::task::JoinHandle<()>>,
+    /// RTCP round-trip times, sampled once a second while voice is being sent.
+    voice_rtts: Arc<std::sync::Mutex<Vec<f64>>>,
 }
 
 impl Probe {
+    /// Start sending synthetic voice, the way `media_start_mic` does.
+    async fn start_voice(&mut self, peer: &str) -> Result<(), String> {
+        let track = self.mgr.add_audio_track_to_all(&self.sink).await?;
+        let (mgr, peer, rtts) = (self.mgr.clone(), peer.to_string(), self.voice_rtts.clone());
+        self.voice = Some(tokio::spawn(async move {
+            tokio::select! {
+                r = send_voice(&track) => {
+                    if let Err(e) = r {
+                        log::error!("[netprobe] synthetic voice stopped: {e}");
+                    }
+                }
+                _ = sample_rtt(&mgr, &peer, &rtts) => {}
+            }
+        }));
+        Ok(())
+    }
+
+    fn stop_voice(&mut self) {
+        if let Some(task) = self.voice.take() {
+            task.abort();
+        }
+    }
+
+    /// This side's half of the voice result: what arrived here, and what RTCP
+    /// says about what was sent from here.
+    async fn media_report(&self, peer: &str) -> Value {
+        let sent = self.mgr.audio_send_stats(peer).await;
+        json!({
+            "rx": self.audio_rx,
+            "packets_sent": sent.as_ref().map(|s| s.packets_sent),
+            "rtcp_lost": sent.as_ref().map(|s| s.packets_lost),
+            "rtt_ms": median(&self.voice_rtts.lock().unwrap()),
+        })
+    }
+
     /// Send a signal the way `signal_send` does: the LAN route to the peer
     /// if one is registered, else the rendezvous connection.
     async fn send_lan(&self, to: &str, msg: Value) {
@@ -422,6 +500,16 @@ impl Probe {
                 log::info!("[netprobe] ICE restart to {} (attempt {})", s("userId"), p["attempt"]);
                 self.ice_restarts += 1;
             }
+            "webrtc_track" if s("kind") == "audio" => {
+                // Host: answer voice with voice. The offer that carried the
+                // track is fully answered by now, so this side may re-offer.
+                if self.voice.is_none() {
+                    if let Err(e) = self.start_voice(&s("userId")).await {
+                        log::warn!("[netprobe] voice reply to {} failed: {e}", s("userId"));
+                    }
+                }
+            }
+            "media_audio_stats" => self.audio_rx = Some(p),
             "lan_peer_lost" => return Some(ProbeEvent::RouteLost(s("userId"))),
             "webrtc_connected" => return Some(ProbeEvent::Connected(s("userId"))),
             "webrtc_disconnected" => return Some(ProbeEvent::Disconnected(s("userId"))),
@@ -435,6 +523,14 @@ impl Probe {
                             log::warn!("[netprobe] pong to {from} failed: {e}");
                         }
                     }
+                    Some("probe_media_stop") => {
+                        self.stop_voice();
+                        let report = json!({ "type": "probe_media_report", "report": self.media_report(&from).await });
+                        if let Err(e) = self.mgr.send(&from, report.to_string()).await {
+                            log::warn!("[netprobe] media report to {from} failed: {e}");
+                        }
+                    }
+                    Some("probe_media_report") => return Some(ProbeEvent::MediaReport(msg["report"].clone())),
                     Some("probe_pong") => return msg["seq"].as_u64().map(ProbeEvent::Pong),
                     _ => {}
                 }
@@ -481,11 +577,152 @@ async fn run_host(mut probe: Probe, timeout: Option<Duration>, manual: Option<(P
             Some(ProbeEvent::RendezvousState(state)) => {
                 println!("{}", json!({ "event": "rendezvous", "state": state }));
             }
-            Some(ProbeEvent::Pong(_) | ProbeEvent::PeerUnavailable(_) | ProbeEvent::RouteLost(_)) => {}
+            Some(ProbeEvent::Pong(_) | ProbeEvent::PeerUnavailable(_) | ProbeEvent::RouteLost(_) | ProbeEvent::MediaReport(_)) => {}
             None => break,
         }
     }
     0
+}
+
+// ── Synthetic voice (plan step 6b) ──────────────────────────────────────────
+
+/// Quality limits for the voice stage (`--max-*`), applied to both directions.
+#[derive(Debug, Clone, Copy)]
+struct MediaLimits {
+    loss_pct: f64,
+    jitter_ms: f64,
+    rtt_ms: f64,
+}
+
+impl Default for MediaLimits {
+    fn default() -> Self {
+        MediaLimits { loss_pct: 100.0, jitter_ms: f64::INFINITY, rtt_ms: f64::INFINITY }
+    }
+}
+
+/// Share of the sent packets the receiver must have been in a position to see
+/// (sequence span / packets sent). Catches a stream that starts late or dies early,
+/// which loss alone does not show.
+const MIN_MEDIA_COVERAGE: f64 = 0.9;
+
+/// Send a tone as 20 ms Opus frames in real time, with the mic encoder's settings.
+async fn send_voice(track: &TrackLocalStaticSample) -> Result<(), String> {
+    const FRAME: usize = 960;
+    let mut encoder = opus::Encoder::new(48000, opus::Channels::Mono, opus::Application::Voip).map_err(|e| e.to_string())?;
+    let mut ticker = tokio::time::interval(Duration::from_millis(20));
+    let mut encoded = vec![0u8; 4000];
+    let mut n = 0usize;
+    loop {
+        ticker.tick().await;
+        let pcm: Vec<f32> = (n..n + FRAME)
+            .map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / 48000.0).sin() * 0.3)
+            .collect();
+        n = (n + FRAME) % 48000; // whole periods per second, so the phase is continuous
+        let len = encoder.encode_float(&pcm, &mut encoded).map_err(|e| e.to_string())?;
+        let sample = Sample {
+            data: encoded[..len].to_vec().into(),
+            duration: Duration::from_millis(20),
+            ..Default::default()
+        };
+        if let Err(e) = track.write_sample(&sample).await {
+            log::debug!("[netprobe] write_sample: {e}");
+        }
+    }
+}
+
+/// Collect the RTCP round-trip time to `peer` once a second, forever.
+async fn sample_rtt(mgr: &WebRTCManager, peer: &str, out: &std::sync::Mutex<Vec<f64>>) {
+    let mut ticker = tokio::time::interval(Duration::from_secs(1));
+    loop {
+        ticker.tick().await;
+        if let Some(rtt) = mgr.audio_send_stats(peer).await.and_then(|s| s.rtt_ms) {
+            log::debug!("[netprobe] voice RTT to {peer}: {rtt:.1} ms");
+            out.lock().unwrap().push(rtt);
+        }
+    }
+}
+
+/// The median, because RTCP round trips use the wall clock: a clock step during
+/// one report gives a sample that is far off.
+fn median(samples: &[f64]) -> Option<f64> {
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    sorted.get(sorted.len() / 2).copied()
+}
+
+/// Combine one direction (`rx` from the receiving side's report, the rest from
+/// the sending side's) and list the limits it breaks.
+fn judge_media(name: &str, sender: &Value, receiver: &Value, limits: &MediaLimits) -> (Value, Vec<String>) {
+    let round = |v: f64| (v * 10.0).round() / 10.0;
+    let sent = sender["packets_sent"].as_u64().unwrap_or(0);
+    let rtt = sender["rtt_ms"].as_f64();
+    let rx = &receiver["rx"];
+    let num = |k: &str| rx[k].as_f64().unwrap_or(0.0);
+    let mut problems = Vec::new();
+    if sent == 0 || rx.is_null() {
+        problems.push(format!("{name}: no audio arrived ({sent} packets sent)"));
+    } else {
+        let coverage = num("expected") / sent as f64;
+        if coverage < MIN_MEDIA_COVERAGE {
+            problems.push(format!("{name}: receiver saw only {:.0}% of the stream", coverage * 100.0));
+        }
+        if num("lossPct") > limits.loss_pct {
+            problems.push(format!("{name}: loss {:.1}% > {}%", num("lossPct"), limits.loss_pct));
+        }
+        if num("jitterMs") > limits.jitter_ms {
+            problems.push(format!("{name}: jitter {:.1} ms > {} ms", num("jitterMs"), limits.jitter_ms));
+        }
+        match rtt {
+            Some(ms) if ms > limits.rtt_ms => problems.push(format!("{name}: RTT {ms:.0} ms > {} ms", limits.rtt_ms)),
+            Some(_) => {}
+            None => problems.push(format!("{name}: no RTCP round-trip time")),
+        }
+    }
+    let summary = json!({
+        "sent": sent,
+        "received": rx["received"],
+        "loss_pct": round(num("lossPct")),
+        "jitter_ms": round(num("jitterMs")),
+        "max_gap_ms": round(num("maxGapMs")),
+        "rtcp_lost": sender["rtcp_lost"],
+        "rtt_ms": rtt.map(round),
+    });
+    (summary, problems)
+}
+
+/// Joiner's voice stage: send and receive for `secs`, then collect both halves.
+async fn run_voice(probe: &mut Probe, peer: &str, secs: u64, limits: &MediaLimits, result: &mut Value) -> bool {
+    if let Err(e) = probe.start_voice(peer).await {
+        result["error"] = json!(format!("start voice: {e}"));
+        return false;
+    }
+    let end = Instant::now() + Duration::from_secs(secs);
+    while probe.next(end).await.is_some() {}
+    probe.stop_voice();
+    if let Err(e) = probe.mgr.send(peer, json!({ "type": "probe_media_stop" }).to_string()).await {
+        result["error"] = json!(format!("media stop: {e}"));
+        return false;
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let host = loop {
+        match probe.next(deadline).await {
+            Some(ProbeEvent::MediaReport(r)) => break r,
+            Some(_) => {}
+            None => {
+                result["error"] = json!("no media report from the host");
+                return false;
+            }
+        }
+    };
+    let own = probe.media_report(peer).await;
+    let (up, mut problems) = judge_media("up", &own, &host, limits);
+    let (down, more) = judge_media("down", &host, &own, limits);
+    problems.extend(more);
+    result["media"] = json!({ "up": up, "down": down });
+    if !problems.is_empty() {
+        result["error"] = json!(problems.join("; "));
+    }
+    problems.is_empty()
 }
 
 /// Echo-stage bookkeeping for the joiner.
@@ -524,6 +761,8 @@ struct EchoOpts {
     /// Long-run mode (`--duration`).
     duration: Option<Duration>,
     reconnect_after: Duration,
+    /// Voice stage after the echoes (`--media-secs`).
+    media: Option<(u64, MediaLimits)>,
 }
 
 /// Pause before each reconnect attempt in long-run mode (the last value repeats).
@@ -776,7 +1015,7 @@ async fn run_joiner(
         let _ = probe.mgr.destroy_all().await;
         return if ok { 0 } else { 1 };
     }
-    let EchoOpts { pings, ping_timeout, ping_interval, .. } = opts;
+    let EchoOpts { pings, ping_timeout, ping_interval, media, .. } = opts;
     let mut echo = EchoStats::default();
     for seq in 0..pings as u64 {
         if seq > 0 && !ping_interval.is_zero() {
@@ -812,9 +1051,22 @@ async fn run_joiner(
     }
     let echoes_ok = rtts.len() == pings as usize;
     let type_ok = expect_type.as_deref().map_or(true, |t| connection_type == Some(t));
-    let ok = echoes_ok && type_ok;
+    // 4. Voice, once the connection itself is known to be good.
+    let media_ok = match media {
+        Some((secs, limits)) if echoes_ok && type_ok => run_voice(&mut probe, &peer, secs, &limits, &mut result).await,
+        _ => true,
+    };
+    let ok = echoes_ok && type_ok && media_ok;
     result["ok"] = json!(ok);
-    result["stage"] = json!(if !echoes_ok { "echo" } else if !type_ok { "type" } else { "done" });
+    result["stage"] = json!(if !echoes_ok {
+        "echo"
+    } else if !type_ok {
+        "type"
+    } else if !media_ok {
+        "media"
+    } else {
+        "done"
+    });
     println!("{result}");
     let _ = probe.mgr.destroy_all().await;
     if ok { 0 } else { 1 }
@@ -1040,6 +1292,9 @@ async fn main() {
         events: rx,
         relay_retried: false,
         ice_restarts: 0,
+        audio_rx: None,
+        voice: None,
+        voice_rtts: Arc::default(),
     };
 
     if let Some(url) = &args.rendezvous {
@@ -1074,6 +1329,7 @@ async fn main() {
                 ping_interval: Duration::from_millis(args.ping_interval_ms),
                 duration: args.duration_secs.map(Duration::from_secs),
                 reconnect_after: Duration::from_secs(args.reconnect_after_secs),
+                media: args.media_secs.map(|s| (s, args.media_limits)),
             };
             run_joiner(probe, signal, opts, timeout, args.expect_type).await
         }
@@ -1110,6 +1366,8 @@ mod tests {
             timeout_secs: None,
             duration_secs: None,
             reconnect_after_secs: 25,
+            media_secs: None,
+            media_limits: MediaLimits::default(),
             relay_only: false,
             expect_type: None,
             no_relay_retry: false,
@@ -1234,6 +1492,55 @@ mod tests {
         o.pong(t0 + Duration::from_secs(1));
         o.finish(t0 + Duration::from_secs(21));
         assert_eq!(o.downtime, Duration::from_secs(19));
+    }
+
+    #[test]
+    fn validate_rejects_voice_in_a_long_run() {
+        let mut a = args("joiner");
+        a.connect = Some(("10.0.1.2".into(), 7800));
+        a.peer = Some("host".into());
+        a.media_secs = Some(20);
+        assert!(validate(&a).is_ok());
+        a.duration_secs = Some(60);
+        assert!(validate(&a).unwrap_err().contains("--media-secs"));
+    }
+
+    fn sender(sent: u64, rtt: Option<f64>) -> Value {
+        json!({ "rx": null, "packets_sent": sent, "rtcp_lost": 0, "rtt_ms": rtt })
+    }
+
+    fn receiver(expected: u64, loss: f64, jitter: f64) -> Value {
+        json!({ "rx": { "received": expected, "expected": expected, "lossPct": loss, "jitterMs": jitter, "maxGapMs": 21.0 } })
+    }
+
+    #[test]
+    fn media_within_the_limits_passes() {
+        let limits = MediaLimits { loss_pct: 5.0, jitter_ms: 30.0, rtt_ms: 400.0 };
+        let (_, problems) = judge_media("up", &sender(1000, Some(300.0)), &receiver(990, 2.0, 8.0), &limits);
+        assert!(problems.is_empty(), "{problems:?}");
+    }
+
+    #[test]
+    fn each_broken_media_limit_is_reported() {
+        let limits = MediaLimits { loss_pct: 5.0, jitter_ms: 30.0, rtt_ms: 400.0 };
+        let (_, problems) = judge_media("up", &sender(1000, Some(500.0)), &receiver(500, 6.0, 31.0), &limits);
+        assert_eq!(problems.len(), 4, "{problems:?}");
+        let (_, problems) = judge_media("down", &sender(1000, None), &receiver(1000, 0.0, 1.0), &limits);
+        assert_eq!(problems, ["down: no RTCP round-trip time"]);
+    }
+
+    #[test]
+    fn median_ignores_an_outlier() {
+        assert_eq!(median(&[]), None);
+        assert_eq!(median(&[300.0]), Some(300.0));
+        assert_eq!(median(&[290.0, 1216.0, 300.0]), Some(300.0));
+    }
+
+    #[test]
+    fn silence_fails_even_without_limits() {
+        let limits = MediaLimits::default();
+        assert_eq!(judge_media("up", &sender(1000, Some(1.0)), &json!({ "rx": null }), &limits).1.len(), 1);
+        assert_eq!(judge_media("up", &sender(0, None), &receiver(10, 0.0, 0.0), &limits).1.len(), 1);
     }
 
     #[test]

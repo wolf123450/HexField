@@ -10,6 +10,7 @@ mod db;
 mod commands;
 pub mod event_sink;
 pub mod rendezvous;
+pub mod rtp_stats;
 #[cfg(feature = "native-media")]
 mod capture;
 #[cfg(not(mobile))]
