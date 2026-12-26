@@ -51,7 +51,7 @@ app wraps the same SDP in a signed, compressed code (`directConnectService.ts`).
 ## Run locally (Linux or WSL2)
 
 ```bash
-sudo apt-get install -y coturn iproute2 iptables jq libsqlite3-dev
+sudo apt-get install -y coturn iproute2 iptables jq openssl libsqlite3-dev
 (cd src-tauri && cargo build --features netprobe --bin hexfield-netprobe)
 (cd server && cargo build)   # for the `rdv` rows
 sudo PROBE=$PWD/src-tauri/target/debug/hexfield-netprobe SERVER=$PWD/server/target/debug/hexfield-server \
@@ -136,6 +136,8 @@ rendezvous fallback for invites), flip the matching row from `fail` to `pass`.
 |---|---|---|
 | `cone` | `MASQUERADE` | Home router (port-preserving, stateful filtering) |
 | `symmetric` | `MASQUERADE --random-fully` | Carrier-grade NAT (CGNAT), many corporate firewalls |
+| `udpblock` | `cone`, all UDP from the LAN dropped | Guest or corporate Wi-Fi that blocks UDP |
+| `webonly` | `cone`, only TCP 443 and the lab rendezvous port (7700, stands in for `wss://…:443`) get out | Strict corporate Wi-Fi |
 
 The optional last column is the expected connection type (`lan`, `direct` or
 `relay`). The probe fails a passing row with stage `type` if the type differs,
@@ -144,7 +146,10 @@ policy).
 
 The `ice` column selects the ICE servers: `stun` means STUN only; `turn`
 means STUN plus TURN with all candidate types, as the app would use them; `relay`
-means STUN plus TURN restricted to relay candidates (`--relay-only`).
+means STUN plus TURN restricted to relay candidates (`--relay-only`). `turn-tcp`
+is `turn` plus TURN over TCP (3478), and `turns` is `turn` plus TURN over TLS (443).
+coturn uses a self-signed certificate made per `OUT` directory; the probes trust it
+through `SSL_CERT_FILE` (set `LAB_CERT_FILE` to another CA file to see it refused).
 
 `forward=yes` forwards natA's TCP signal port to the host. This stands in for a
 successful UPnP mapping or a manual port forward. Without it, the joiner has only
@@ -176,7 +181,7 @@ the host's LAN address, just like an invite created behind an unmapped NAT.
     connect-stage. `ice`: webrtc-ice sends one STUN Binding request per server,
     with no retransmit, so a lost one leaves a peer without a srflx candidate
     (look for `could not get server reflexive address` in `<case>.*.err`).
-    `sctp` (rarer): a lost DTLS final flight, fixed in webrtc 0.17.4.
+    `sctp` (rarer): a lost DTLS final flight, fixed since webrtc 0.17.5.
     Numbers: plan step 6a.
 
 - Joins with no port forward fail at the signaling stage, before WebRTC starts.
@@ -195,6 +200,11 @@ the host's LAN address, just like an invite created behind an unmapped NAT.
   15 s (`RELAY_RETRY_AFTER` in `webrtc_manager.rs`) and connects at about 17 s
   (`relay_retry: true`). A TURN server that denies private peer addresses
   (coturn `denied-peer-ip`) avoids the fault.
+
+- UDP-blocked networks (plan step 5): with UDP TURN only, ICE fails. TURN over
+  TCP connects in ~2.1 s. With only TCP 443 open on one or both sides, signaling
+  through the rendezvous server plus `turns:` connects in ~7 s (5 s of that is the
+  failed direct dial).
 
 ## Scope
 

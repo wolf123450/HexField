@@ -8,8 +8,7 @@ the `v0.17.x` branch. Our patch lives in
 
 **Status (2026-12-16).** #914 is closed. The maintainer does not actively
 maintain `v0.17.x` but accepts bug-fix PRs for it, and recommends newer
-versions (`v0.2x`, `master`). `webrtc-sctp` 0.17.4 (2026-12-14, the current
-`v0.17.x` head) still has both bugs in this file: the SACK desync and the
+versions (`v0.2x`, `master`). `webrtc-sctp` 0.17.5 (checked 2026-12-25) still has both bugs in this file: the SACK desync and the
 delayed-ack timer (second draft, at the end). Both PRs would target
 `v0.17.x`. Nothing has been posted beyond the issue.
 

@@ -12,7 +12,7 @@
 [package]
 edition = "2021"
 name = "webrtc-sctp"
-version = "0.17.1"
+version = "0.17.5"
 authors = ["Rain Liu <yliu@webrtc.rs>"]
 build = false
 autolib = false
@@ -44,6 +44,10 @@ bench = false
 [[example]]
 name = "throughput"
 path = "examples/throughput.rs"
+
+[[test]]
+name = "large_message"
+path = "tests/large_message.rs"
 
 [dependencies.arc-swap]
 version = "1"
@@ -85,7 +89,7 @@ features = [
 ]
 
 [dependencies.util]
-version = "0.17.1"
+version = "0.17.5"
 features = ["conn"]
 default-features = false
 package = "webrtc-util"

@@ -1,11 +1,11 @@
 # Local patch to webrtc-sctp
 
-This directory is the crates.io release of `webrtc-sctp` **0.17.1**
-(webrtc-rs/webrtc commit `e9fe1bc4207a0c6b8d28d5583a118419be60f3c2`,
+This directory is the crates.io release of `webrtc-sctp` **0.17.5**
+(webrtc-rs/webrtc commit `ab3e6def610d04fbc5bfb1b8c8b9112af3ecb752`,
 path `sctp/`), with two fixes applied. It is wired in by `[patch.crates-io]` in
-`src-tauri/Cargo.toml`. The first commit that adds this directory is the
-unmodified upstream copy, so `git diff <that commit> -- src-tauri/patches/webrtc-sctp`
-shows the whole patch.
+`src-tauri/Cargo.toml`. The commit "bump webrtc 0.17.1 -> 0.17.5, vendor
+webrtc-sctp 0.17.5 unmodified" holds the unmodified upstream copy, so
+`git diff <that commit> -- src-tauri/patches/webrtc-sctp` shows the whole patch.
 
 ## The bug
 
@@ -59,7 +59,9 @@ and runs after the ack point has been advanced, so it cannot desync the queue.
 Unit tests for the bad-SACK cases are at the end of
 `src/association/association_internal/association_internal_test.rs`.
 Run them from this directory, with a target dir of its own:
-`cargo test --lib association_internal`. A plain `cargo test --lib` also shows
+`cargo test --lib association_internal`. The directory has no `Cargo.lock`; if
+cargo picks dependencies that need a newer rustc, copy the `Cargo.lock` of the
+crates.io package here for the run and delete it after. A plain `cargo test --lib` also shows
 two failures in `fuzz_artifact_test`. They exist upstream too: those tests read
 a `fuzz/artifacts` directory that the crates.io package does not ship.
 
@@ -106,7 +108,7 @@ Unit tests (all three fail on the unpatched code): `test_ack_timer_restarts_afte
 ## Dropping the patch
 
 When an upstream `webrtc-sctp` release contains equivalent fixes for both bugs
-(0.17.4, the last release checked, contains neither):
+(0.17.5, the last release checked, contains neither):
 
 1. Delete the `[patch.crates-io]` block from `src-tauri/Cargo.toml`.
 2. Delete `src-tauri/patches/webrtc-sctp/`.
@@ -118,10 +120,10 @@ If `webrtc` is bumped while the patch is kept, re-vendor the matching
 versions match, and cargo prints `Patch webrtc-sctp ... was not used` otherwise.
 Check with `cargo tree -i webrtc-sctp` (the path must point here).
 
-Tried on 0.17.4 (2026-12-16, experiment only): `git diff <vendor commit> HEAD --
-src-tauri/patches/webrtc-sctp/src` applies to the 0.17.4 crate with `patch -p4`
-(offsets only). The bad-SACK test helper `sack_test_association` then needs
-`mtu: 0,` in its `Config` (0.17.4 added the field). Result: 143 tests pass,
-plus the same 2 `fuzz_artifact_test` failures, and the app builds.
+To re-vendor: save `git diff <vendor commit> HEAD -- src-tauri/patches/webrtc-sctp`,
+replace the directory with the new release, commit that, then apply the diff.
+For 0.17.5 only the bad-SACK tests needed a manual append (upstream added tests
+at the same place) and `mtu: 0,` in their `Config`. Result: 154 tests pass, plus
+the same 2 `fuzz_artifact_test` failures.
 
 Draft upstream issue and PR text: `docs/upstream/webrtc-sctp-sack.md`.

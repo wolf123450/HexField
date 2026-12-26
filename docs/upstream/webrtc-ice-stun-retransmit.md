@@ -21,7 +21,7 @@ then waits up to 5 s for a reply. If the request or the reply is lost, the
 agent gets no srflx candidate from that server and logs
 `could not get server reflexive address udp4 stun:…: deadline has elapsed`.
 RFC 8489 §6.2.1 asks a UDP client to retransmit (RTO 500 ms, doubling, 7
-tries). Present in 0.17.1 and 0.17.4.
+tries). Present in 0.17.1 through 0.17.5.
 
 With one STUN server and two peers behind NATs that drop unsolicited
 inbound packets, the peer without a srflx candidate has only a private host

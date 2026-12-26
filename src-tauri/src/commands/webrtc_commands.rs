@@ -30,9 +30,29 @@ pub struct IceServerInput {
 const MAX_ICE_SERVERS: usize = 16;
 const MAX_URLS_PER_SERVER: usize = 4;
 
-/// Validate frontend ICE servers. Drops what webrtc-rs 0.17 cannot use
-/// (`turns:` and TCP TURN; its TURN client is UDP-only) and TURN entries
-/// without credentials. Falls back to the defaults when nothing usable remains.
+/// Whether webrtc-rs can use this ICE server URL: `stun:`, `turn:` over UDP or
+/// TCP, and `turns:` over TCP (TLS). DTLS TURN (`turns:…?transport=udp`) is not
+/// implemented. Any other query makes webrtc-rs reject the whole configuration,
+/// so it must not get through.
+fn is_usable_ice_url(url: &str, has_creds: bool) -> bool {
+    let (base, query) = match url.split_once('?') {
+        Some((base, query)) => (base, Some(query)),
+        None => (url, None),
+    };
+    if base.starts_with("stun:") {
+        query.is_none()
+    } else if base.starts_with("turn:") {
+        has_creds && matches!(query, None | Some("transport=udp" | "transport=tcp"))
+    } else if base.starts_with("turns:") {
+        has_creds && matches!(query, None | Some("transport=tcp"))
+    } else {
+        false
+    }
+}
+
+/// Validate frontend ICE servers. Drops URLs webrtc-rs cannot use (see
+/// `is_usable_ice_url`) and TURN entries without credentials. Falls back to the
+/// defaults when nothing usable remains.
 fn sanitize_ice_servers(input: Vec<IceServerInput>) -> Vec<RTCIceServer> {
     let mut out = Vec::new();
     for server in input.into_iter().take(MAX_ICE_SERVERS) {
@@ -42,13 +62,7 @@ fn sanitize_ice_servers(input: Vec<IceServerInput>) -> Vec<RTCIceServer> {
             .into_iter()
             .take(MAX_URLS_PER_SERVER)
             .filter(|url| {
-                let usable = if url.starts_with("stun:") {
-                    true
-                } else if url.starts_with("turn:") {
-                    has_creds && !url.contains("transport=tcp")
-                } else {
-                    false
-                };
+                let usable = is_usable_ice_url(url, has_creds);
                 if !usable {
                     log::warn!("[webrtc] ignoring unsupported ICE server URL: {url}");
                 }
@@ -274,10 +288,23 @@ mod tests {
     }
 
     #[test]
-    fn drops_turns_tcp_and_credentialless_turn() {
+    fn keeps_tcp_and_tls_turn_with_credentials() {
+        let urls = [
+            "turn:turn.example.org:3478?transport=tcp",
+            "turns:turn.example.org:443?transport=tcp",
+            "turns:turn.example.org:443",
+        ];
+        let out = sanitize_ice_servers(vec![server(&urls, "u", "p")]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].urls, urls.map(String::from).to_vec());
+    }
+
+    #[test]
+    fn drops_unusable_and_credentialless_urls() {
         let out = sanitize_ice_servers(vec![
-            server(&["turns:turn.example.org:443", "turn:turn.example.org:3478?transport=tcp"], "u", "p"),
-            server(&["turn:turn.example.org:3478"], "", ""),
+            server(&["turns:turn.example.org:443?transport=udp", "turn:turn.example.org:3478?transport=quic"], "u", "p"),
+            server(&["turn:turn.example.org:3478", "turns:turn.example.org:443"], "", ""),
+            server(&["stun:stun.example.org:3478?transport=udp"], "", ""),
             server(&["stun:stun.example.org:3478", "https://evil.example"], "", ""),
         ]);
         assert_eq!(out.len(), 1);
@@ -286,7 +313,7 @@ mod tests {
 
     #[test]
     fn falls_back_to_defaults_when_nothing_usable() {
-        let out = sanitize_ice_servers(vec![server(&["turns:x:443"], "u", "p")]);
+        let out = sanitize_ice_servers(vec![server(&["turns:x:443?transport=udp"], "u", "p")]);
         assert_eq!(out, crate::webrtc_manager::default_ice_servers());
         assert_eq!(sanitize_ice_servers(vec![]), crate::webrtc_manager::default_ice_servers());
     }

@@ -19,7 +19,8 @@
         rows="4"
         @change="saveTURNServers"
       />
-      <p class="form-hint">JSON array of RTCIceServer objects. Leave blank to use peer-relay only.</p>
+      <p class="form-hint">JSON array of RTCIceServer objects. Leave blank to use peer-relay only.
+        If your network blocks UDP, use a server with TLS on port 443, for example "turns:yourserver.com:443".</p>
     </div>
 
     <div class="form-row">

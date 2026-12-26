@@ -390,6 +390,25 @@ pub fn default_ice_servers() -> Vec<RTCIceServer> {
     }]
 }
 
+/// TLS settings for `turns:` servers (TURN over TLS, for networks that only
+/// allow TCP 443): certificates are checked against the OS trust store. Built
+/// once. `None` (webrtc-rs then skips `turns:` servers) if the store can't load.
+fn turn_tls_config() -> Option<Arc<rustls::ClientConfig>> {
+    use rustls_platform_verifier::BuilderVerifierExt;
+    static CONFIG: std::sync::OnceLock<Option<Arc<rustls::ClientConfig>>> = std::sync::OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .and_then(|builder| builder.with_platform_verifier())
+                .map(|builder| Arc::new(builder.with_no_client_auth()))
+                .map_err(|e| log::error!("[webrtc] no TLS for turns: servers: {e}"))
+                .ok()
+        })
+        .clone()
+}
+
 /// The DTLS certificate fingerprint of an SDP (the first `a=fingerprint:`
 /// value; with BUNDLE every section carries the same one).
 fn sdp_fingerprint(sdp: &str) -> Option<&str> {
@@ -443,13 +462,13 @@ impl WebRTCManager {
         self.relay_retry.store(enabled, Ordering::Relaxed);
     }
 
-    /// True when a (UDP) TURN server is configured, i.e. a relay path may exist.
+    /// True when a TURN server is configured, i.e. a relay path may exist.
     fn has_turn(&self) -> bool {
         self.ice_servers
             .lock()
             .unwrap()
             .iter()
-            .any(|s| s.urls.iter().any(|u| u.starts_with("turn:")))
+            .any(|s| s.urls.iter().any(|u| u.starts_with("turn:") || u.starts_with("turns:")))
     }
 
     /// True when an offer made with this ICE policy should schedule the
@@ -478,6 +497,7 @@ impl WebRTCManager {
 
         let relay_only = relay_only || self.relay_only.load(Ordering::Relaxed);
         let mut setting_engine = SettingEngine::default();
+        setting_engine.set_turn_tls_config(turn_tls_config());
         if relay_only {
             setting_engine.set_ice_timeouts(
                 Some(RELAY_ICE_DISCONNECTED),
@@ -1919,6 +1939,11 @@ mod tests {
         mgr.set_ice_servers(vec![turn_server()]);
         assert!(mgr.wants_relay_retry(false));
         assert!(!mgr.wants_relay_retry(true), "a relay-only offer is already the retry");
+
+        // TURN over TLS alone also gives a relay path.
+        let urls = vec!["turns:198.51.100.1:443?transport=tcp".to_owned()];
+        mgr.set_ice_servers(vec![RTCIceServer { urls, ..turn_server() }]);
+        assert!(mgr.wants_relay_retry(false));
     }
 
     #[test]
