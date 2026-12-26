@@ -88,5 +88,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: netlab-logs
-          path: ${{ runner.temp }}/netlab
+          # tls/ holds the lab TURN key: root-only (sudo), and not for upload.
+          path: |
+            ${{ runner.temp }}/netlab
+            !${{ runner.temp }}/netlab/tls/**
           if-no-files-found: ignore
