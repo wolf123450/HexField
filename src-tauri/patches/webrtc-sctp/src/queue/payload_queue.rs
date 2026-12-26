@@ -88,6 +88,16 @@ impl PayloadQueue {
         None
     }
 
+    /// Removes every chunk up to and including `tsn`.
+    pub(crate) fn pop_through(&mut self, tsn: u32) {
+        while let Some(&oldest) = self.sorted.front() {
+            if sna32gt(oldest, tsn) {
+                break;
+            }
+            self.pop(oldest);
+        }
+    }
+
     /// get returns reference to chunkPayloadData with the given TSN value.
     pub(crate) fn get(&self, tsn: u32) -> Option<&ChunkPayloadData> {
         self.chunk_map.get(&tsn)
@@ -98,7 +108,7 @@ impl PayloadQueue {
 
     /// popDuplicates returns an array of TSN values that were found duplicate.
     pub(crate) fn pop_duplicates(&mut self) -> Vec<u32> {
-        self.dup_tsn.drain(..).collect()
+        std::mem::take(&mut self.dup_tsn)
     }
 
     pub(crate) fn get_gap_ack_blocks(&self, cumulative_tsn: u32) -> Vec<GapAckBlock> {

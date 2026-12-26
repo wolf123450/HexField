@@ -427,11 +427,14 @@ async fn test_pending_queue_selection_persistence() -> Result<()> {
 #[tokio::test]
 async fn test_pending_queue_append() -> Result<()> {
     let pq = PendingQueue::new();
-    pq.append(vec![
-        make_data_chunk(0, false, NO_FRAGMENT),
-        make_data_chunk(1, false, NO_FRAGMENT),
-        make_data_chunk(3, false, NO_FRAGMENT),
-    ])
+    pq.append(
+        vec![
+            make_data_chunk(0, false, NO_FRAGMENT),
+            make_data_chunk(1, false, NO_FRAGMENT),
+            make_data_chunk(3, false, NO_FRAGMENT),
+        ],
+        || {},
+    )
     .await;
     assert_eq!(pq.get_num_bytes(), 30, "total bytes mismatch");
     assert_eq!(pq.len(), 3, "len mismatch");
@@ -450,7 +453,7 @@ use super::reassembly_queue::*;
 
 #[test]
 fn test_reassembly_queue_ordered_fragments() -> Result<()> {
-    let mut rq = ReassemblyQueue::new(0);
+    let mut rq = ReassemblyQueue::new(0, Default::default());
 
     let org_ppi = PayloadProtocolIdentifier::Binary;
 
@@ -493,7 +496,7 @@ fn test_reassembly_queue_ordered_fragments() -> Result<()> {
 
 #[test]
 fn test_reassembly_queue_unordered_fragments() -> Result<()> {
-    let mut rq = ReassemblyQueue::new(0);
+    let mut rq = ReassemblyQueue::new(0, Default::default());
 
     let org_ppi = PayloadProtocolIdentifier::Binary;
 
@@ -551,7 +554,7 @@ fn test_reassembly_queue_unordered_fragments() -> Result<()> {
 
 #[test]
 fn test_reassembly_queue_ordered_and_unordered_fragments() -> Result<()> {
-    let mut rq = ReassemblyQueue::new(0);
+    let mut rq = ReassemblyQueue::new(0, Default::default());
     let org_ppi = PayloadProtocolIdentifier::Binary;
     let chunk = ChunkPayloadData {
         payload_type: org_ppi,
@@ -607,7 +610,7 @@ fn test_reassembly_queue_ordered_and_unordered_fragments() -> Result<()> {
 
 #[test]
 fn test_reassembly_queue_unordered_complete_skips_incomplete() -> Result<()> {
-    let mut rq = ReassemblyQueue::new(0);
+    let mut rq = ReassemblyQueue::new(0, Default::default());
 
     let org_ppi = PayloadProtocolIdentifier::Binary;
 
@@ -672,7 +675,7 @@ fn test_reassembly_queue_unordered_complete_skips_incomplete() -> Result<()> {
 
 #[test]
 fn test_reassembly_queue_ignores_chunk_with_wrong_si() -> Result<()> {
-    let mut rq = ReassemblyQueue::new(123);
+    let mut rq = ReassemblyQueue::new(123, Default::default());
 
     let org_ppi = PayloadProtocolIdentifier::Binary;
 
@@ -695,7 +698,7 @@ fn test_reassembly_queue_ignores_chunk_with_wrong_si() -> Result<()> {
 
 #[test]
 fn test_reassembly_queue_ignores_chunk_with_stale_ssn() -> Result<()> {
-    let mut rq = ReassemblyQueue::new(0);
+    let mut rq = ReassemblyQueue::new(0, Default::default());
     rq.next_ssn = 7; // forcibly set expected SSN to 7
 
     let org_ppi = PayloadProtocolIdentifier::Binary;
@@ -719,7 +722,7 @@ fn test_reassembly_queue_ignores_chunk_with_stale_ssn() -> Result<()> {
 
 #[test]
 fn test_reassembly_queue_should_fail_to_read_incomplete_chunk() -> Result<()> {
-    let mut rq = ReassemblyQueue::new(0);
+    let mut rq = ReassemblyQueue::new(0, Default::default());
 
     let org_ppi = PayloadProtocolIdentifier::Binary;
 
@@ -746,7 +749,7 @@ fn test_reassembly_queue_should_fail_to_read_incomplete_chunk() -> Result<()> {
 
 #[test]
 fn test_reassembly_queue_should_fail_to_read_if_the_nex_ssn_is_not_ready() -> Result<()> {
-    let mut rq = ReassemblyQueue::new(0);
+    let mut rq = ReassemblyQueue::new(0, Default::default());
 
     let org_ppi = PayloadProtocolIdentifier::Binary;
 
@@ -774,7 +777,7 @@ fn test_reassembly_queue_should_fail_to_read_if_the_nex_ssn_is_not_ready() -> Re
 
 #[test]
 fn test_reassembly_queue_detect_buffer_too_short() -> Result<()> {
-    let mut rq = ReassemblyQueue::new(0);
+    let mut rq = ReassemblyQueue::new(0, Default::default());
 
     let org_ppi = PayloadProtocolIdentifier::Binary;
 
@@ -809,7 +812,7 @@ fn test_reassembly_queue_detect_buffer_too_short() -> Result<()> {
 
 #[test]
 fn test_reassembly_queue_forward_tsn_for_ordered_fragments() -> Result<()> {
-    let mut rq = ReassemblyQueue::new(0);
+    let mut rq = ReassemblyQueue::new(0, Default::default());
 
     let org_ppi = PayloadProtocolIdentifier::Binary;
 
@@ -865,7 +868,7 @@ fn test_reassembly_queue_forward_tsn_for_ordered_fragments() -> Result<()> {
 
 #[test]
 fn test_reassembly_queue_forward_tsn_for_unordered_fragments() -> Result<()> {
-    let mut rq = ReassemblyQueue::new(0);
+    let mut rq = ReassemblyQueue::new(0, Default::default());
 
     let org_ppi = PayloadProtocolIdentifier::Binary;
 

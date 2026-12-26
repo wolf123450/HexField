@@ -1,7 +1,6 @@
 use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
-use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::{mpsc, Mutex};
 use tokio::time::Duration;
 
@@ -98,6 +97,8 @@ pub(crate) fn calculate_next_timeout(rto: u64, n_rtos: usize) -> u64 {
 /// rtxTimerObserver is the interface to a timer observer.
 /// NOTE: Observers MUST NOT call start() or stop() method on rtxTimer
 /// from within these callbacks.
+// async_trait expands to a #[must_use] fn returning a #[must_use] future (rustc 1.99 clippy)
+#[allow(clippy::double_must_use)]
 #[async_trait]
 pub(crate) trait RtxTimerObserver {
     async fn on_retransmission_timeout(&mut self, timer_id: RtxTimerId, n: usize);
@@ -169,14 +170,6 @@ impl<T: 'static + RtxTimerObserver + Send> RtxTimer<T> {
                         let failure = {
                             if let Some(observer) = timeout_observer.upgrade(){
                                 let mut observer = observer.lock().await;
-                                // HexField patch: stop() (often followed by a
-                                // new start()) may have run while this task
-                                // waited for the observer lock. The timeout
-                                // is stale then: do not retransmit, and do not
-                                // clear the new timer's `close_tx` below.
-                                if matches!(close_rx.try_recv(), Err(TryRecvError::Disconnected)) {
-                                    break;
-                                }
                                 if max_retrans == 0 || n_rtos <= max_retrans {
                                     observer.on_retransmission_timeout(id, n_rtos).await;
                                     false

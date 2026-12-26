@@ -114,7 +114,7 @@ rayon              = { version = "1.10", optional = true }
 image              = { version = "0.25", optional = true }
 
 # WebRTC (Rust-native data channels; replaces browser RTCPeerConnection on Linux)
-webrtc             = { version = "0.17.1", optional = true }
+webrtc             = { version = "0.17.5", optional = true }
 # RTP H.264 depacketizer (transitive dep of webrtc, pinned for direct import)
 rtp                = { version = "0.17.1", optional = true }
 
@@ -140,7 +140,7 @@ tauri-plugin-pilot = { git = "https://github.com/mpiton/tauri-pilot" }
 [dev-dependencies]
 tempfile = "3"
 
-# Vendored webrtc-sctp 0.17.1 with a fix for SACK processing that stalls data
+# Vendored webrtc-sctp 0.17.5 with a fix for SACK processing that stalls data
 # channels under packet loss (plan step 6a). See patches/webrtc-sctp/PATCHES.md.
 # The version must match what Cargo.lock resolves, or cargo ignores the patch.
 [patch.crates-io]
