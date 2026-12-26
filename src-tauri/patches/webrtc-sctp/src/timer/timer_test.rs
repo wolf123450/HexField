@@ -69,6 +69,57 @@ mod test_ack_timer {
 
         Ok(())
     }
+
+    // HexField patch: upstream never cleared the timer after it fired, so the
+    // second start() returned false and the second delayed SACK was never sent.
+    #[tokio::test]
+    async fn test_ack_timer_restarts_after_timeout() -> Result<()> {
+        let ncbs = Arc::new(AtomicU32::new(0));
+        let obs = Arc::new(Mutex::new(TestAckTimerObserver { ncbs: ncbs.clone() }));
+        let interval = Duration::from_millis(20);
+        let mut rt = AckTimer::new(Arc::downgrade(&obs), interval);
+
+        assert!(rt.start(), "first start() should succeed");
+        sleep(interval * 4).await;
+        assert_eq!(ncbs.load(Ordering::SeqCst), 1, "first timeout");
+        assert!(!rt.is_running(), "a fired timer should not be running");
+
+        assert!(rt.start(), "start() after a timeout should succeed");
+        sleep(interval * 4).await;
+        assert_eq!(ncbs.load(Ordering::SeqCst), 2, "second timeout");
+
+        Ok(())
+    }
+
+    // HexField patch: a timeout that waited for the observer lock while the
+    // timer was stopped must not call the observer.
+    #[tokio::test]
+    async fn test_ack_timer_stop_while_waiting_for_observer() -> Result<()> {
+        let ncbs = Arc::new(AtomicU32::new(0));
+        let obs = Arc::new(Mutex::new(TestAckTimerObserver { ncbs: ncbs.clone() }));
+        let interval = Duration::from_millis(20);
+        let mut rt = AckTimer::new(Arc::downgrade(&obs), interval);
+
+        {
+            let _held = obs.lock().await;
+            assert!(rt.start(), "start() should succeed");
+            sleep(interval * 4).await; // fires, then waits for the lock
+            rt.stop();
+            assert!(rt.start(), "restart should succeed");
+        }
+        sleep(Duration::from_millis(5)).await;
+        assert_eq!(
+            ncbs.load(Ordering::SeqCst),
+            0,
+            "stale timeout must be dropped"
+        );
+        assert!(rt.is_running(), "the new timer must stay armed");
+
+        sleep(interval * 4).await;
+        assert_eq!(ncbs.load(Ordering::SeqCst), 1, "the new timer fires once");
+
+        Ok(())
+    }
 }
 
 ///////////////////////////////////////////////////////////////////
@@ -270,6 +321,39 @@ mod test_rtx_timer {
         assert!(!rt.is_running().await, "should not be running");
         assert_eq!(ncbs.load(Ordering::SeqCst), 1, "must be called once");
 
+        Ok(())
+    }
+
+    // HexField patch: a T3-rtx timeout that waited for the observer
+    // (association) lock while a SACK stopped and restarted the timer is
+    // stale; it must not retransmit or disturb the new timer.
+    #[tokio::test]
+    async fn test_rtx_timer_stale_timeout_after_restart() -> Result<()> {
+        let timer_id = RtxTimerId::T3RTX;
+        let ncbs = Arc::new(AtomicU32::new(0));
+        let obs = Arc::new(Mutex::new(TestTimerObserver {
+            ncbs: ncbs.clone(),
+            timer_id,
+            ..Default::default()
+        }));
+        let rt = RtxTimer::new(Arc::downgrade(&obs), timer_id, PATH_MAX_RETRANS);
+
+        {
+            let _held = obs.lock().await;
+            assert!(rt.start(20).await, "should be accepted");
+            sleep(Duration::from_millis(60)).await; // fires, waits for the lock
+            rt.stop().await;
+            assert!(rt.start(1000).await, "restart should be accepted");
+        }
+        sleep(Duration::from_millis(20)).await;
+        assert_eq!(
+            ncbs.load(Ordering::SeqCst),
+            0,
+            "stale timeout must be dropped"
+        );
+        assert!(rt.is_running().await, "the new timer must stay armed");
+
+        rt.stop().await;
         Ok(())
     }
 
