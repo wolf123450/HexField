@@ -11,7 +11,7 @@ use stun::integrity::*;
 use stun::message::*;
 use stun::textattrs::*;
 use stun::xoraddr::*;
-use tokio::time::Duration;
+use tokio::time::{Duration, Instant};
 use util::vnet::net::*;
 use util::Conn;
 
@@ -65,6 +65,13 @@ pub async fn get_xormapped_addr(
 
 const MAX_MESSAGE_SIZE: usize = 1280;
 
+/// First retransmission timeout and number of requests (RFC 8489 section 6.2.1).
+const STUN_RTO: Duration = Duration::from_millis(500);
+const STUN_MAX_REQUESTS: u32 = 7;
+
+/// Sends a Binding request and waits for its response. The request is sent again
+/// after 500 ms, then after 1 s, 2 s and so on, because UDP can lose it or the
+/// response. A `deadline` of zero means no limit.
 pub async fn stun_request(
     conn: &Arc<dyn Conn + Send + Sync>,
     server_addr: SocketAddr,
@@ -73,25 +80,46 @@ pub async fn stun_request(
     let mut request = Message::new();
     request.build(&[Box::new(BINDING_REQUEST), Box::new(TransactionId::new())])?;
 
-    conn.send_to(&request.raw, server_addr).await?;
-    let mut bs = vec![0_u8; MAX_MESSAGE_SIZE];
-    let (n, _) = if deadline > Duration::from_secs(0) {
-        match tokio::time::timeout(deadline, conn.recv_from(&mut bs)).await {
-            Ok(result) => match result {
-                Ok((n, addr)) => (n, addr),
-                Err(err) => return Err(Error::Other(err.to_string())),
-            },
-            Err(err) => return Err(Error::Other(err.to_string())),
+    let exchange = async {
+        conn.send_to(&request.raw, server_addr).await?;
+        let mut sent = 1;
+        let mut rto = STUN_RTO;
+        let mut resend_at = Instant::now() + rto;
+        let mut bs = vec![0_u8; MAX_MESSAGE_SIZE];
+        loop {
+            tokio::select! {
+                received = conn.recv_from(&mut bs) => {
+                    let (n, from) = received?;
+                    let mut res = Message::new();
+                    res.raw = bs[..n].to_vec();
+                    // Not an answer to this request: keep waiting.
+                    if res.decode().is_err() || res.transaction_id != request.transaction_id {
+                        log::debug!("ignoring an unexpected packet from {from} while waiting for STUN");
+                        continue;
+                    }
+                    return Ok(res);
+                }
+                _ = tokio::time::sleep_until(resend_at), if sent < STUN_MAX_REQUESTS => {
+                    // The first request may still be answered, so this is not fatal.
+                    if let Err(err) = conn.send_to(&request.raw, server_addr).await {
+                        log::debug!("could not resend the STUN request to {server_addr}: {err}");
+                    }
+                    sent += 1;
+                    rto *= 2;
+                    resend_at = Instant::now() + rto;
+                }
+            }
         }
-    } else {
-        conn.recv_from(&mut bs).await?
     };
 
-    let mut res = Message::new();
-    res.raw = bs[..n].to_vec();
-    res.decode()?;
-
-    Ok(res)
+    if deadline > Duration::from_secs(0) {
+        match tokio::time::timeout(deadline, exchange).await {
+            Ok(result) => result,
+            Err(err) => Err(Error::Other(err.to_string())),
+        }
+    } else {
+        exchange.await
+    }
 }
 
 pub async fn local_interfaces(

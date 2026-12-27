@@ -143,9 +143,10 @@ tauri-plugin-pilot = { git = "https://github.com/mpiton/tauri-pilot" }
 [dev-dependencies]
 tempfile = "3"
 
-# Vendored webrtc-sctp 0.17.5 with a fix for SACK processing that stalls data
-# channels under packet loss (plan step 6a). See patches/webrtc-sctp/PATCHES.md.
-# The version must match what Cargo.lock resolves, or cargo ignores the patch.
+# Vendored crates with local fixes (plan step 6a), each with a PATCHES.md:
+# webrtc-sctp 0.17.5 (SACK processing that stalls data channels under packet
+# loss) and webrtc-ice 0.17.5 (STUN requests are sent again when lost).
+# The versions must match what Cargo.lock resolves, or cargo ignores the patch.
 [patch.crates-io]
 webrtc-sctp = { path = "patches/webrtc-sctp" }
 webrtc-ice = { path = "patches/webrtc-ice" }
