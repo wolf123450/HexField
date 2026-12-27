@@ -60,9 +60,14 @@ All options available as CLI flags or environment variables:
 | `--max-connections` | `HEXFIELD_MAX_CONNECTIONS` | `5000` | Max concurrent WebSocket connections |
 | `--rate-limit-rps` | `HEXFIELD_RATE_LIMIT_RPS` | `30` | REST API per-IP requests per second |
 | `--rate-limit-burst` | `HEXFIELD_RATE_LIMIT_BURST` | `60` | REST API per-IP burst size |
+| `--trust-proxy` | `HEXFIELD_TRUST_PROXY` | `false` | Rate-limit by the last `X-Forwarded-For` address instead of the connecting one. Set to `true` behind a reverse proxy (otherwise all clients share one limit), and only if the proxy is the only one that can reach the port |
 | `--ws-msg-rps` | `HEXFIELD_WS_MSG_RPS` | `50` | WebSocket per-client messages per second |
 | `--session-secret` | `HEXFIELD_SESSION_SECRET` | *(empty)* | HMAC-SHA256 key for session tokens (keep secret; generate 32+ random bytes once, e.g. `openssl rand -base64 48`, and keep them). If empty, a random key is generated at startup with a warning, and all tokens become invalid when the server restarts |
 | `--session-ttl` | `HEXFIELD_SESSION_TTL` | `86400` | Session token lifetime in seconds |
+
+## Deployment
+
+[`deploy/`](deploy/README.md) sets up the server on a small GCP VM behind Caddy (TLS), with Cloudflare TURN and usage alerts.
 
 ## Docker
 

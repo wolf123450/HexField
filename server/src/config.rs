@@ -28,6 +28,11 @@ pub struct Config {
     pub rate_limit_rps: u32,
     #[arg(long, env = "HEXFIELD_RATE_LIMIT_BURST", default_value_t = 60)]
     pub rate_limit_burst: u32,
+    /// Take the client IP for rate limiting from the last `X-Forwarded-For`
+    /// entry. Enable only behind a reverse proxy, with this port closed to
+    /// everyone else: otherwise clients can choose their own IP.
+    #[arg(long, env = "HEXFIELD_TRUST_PROXY", default_value_t = false, action = clap::ArgAction::Set)]
+    pub trust_proxy: bool,
     #[arg(long, env = "HEXFIELD_WS_MSG_RPS", default_value_t = 50)]
     pub ws_msg_rps: u32,
     /// HMAC key for session tokens. If empty, a random key is generated at

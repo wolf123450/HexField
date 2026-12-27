@@ -72,6 +72,8 @@ src-tauri/                    # Rust backend
 
 scripts/netlab/               # NAT lab (netns + iptables NAT + netem + coturn); CI: .github/workflows/netlab.yml
 
+server/                       # hexfield-server (rendezvous); deploy/ = GCP VM + Caddy + usage alerts
+
 docs/                         # Planning (source of truth for scope and progress)
   architecture-plan.md         # Vision, stack, key decisions log
   TODO.md                      # Phase-by-phase checkbox list — UPDATE WHEN TASKS COMPLETE
@@ -452,6 +454,7 @@ Issues that have already been encountered and fixed. **Do not re-introduce these
 | Opus sends no in-band FEC data for a steady tone (its voice detector calls it noise) | Test loss recovery with a speech-like signal (`speech()` in `voice_playout.rs`), not a sine wave |
 | First message on a new data channel got no reply (`send` returned `Ok(false)`, nothing logged; 1 of 20 echoes lost in CI) | webrtc-rs runs `on_open` and the message reader as separate tasks, so a message can be handled before `on_open` has stored the channel. `wire_data_channel` holds messages until the open handler is done; keep that when touching it |
 | An invite address behind a NAT or firewall never answers, and the OS waits 20 s or more | Pass all of a peer's endpoints to one `lan_connect_peer` call (`{ userId, endpoints }`): they are dialed at once with an 8 s limit. Do not loop over them in the frontend |
+| `tower_governor`: `per_second(n)` means one request every **n seconds**, not n per second; and behind a proxy every client shares the proxy's IP | Use `rate_limit::layer` (`server/src/rate_limit.rs`), and set `HEXFIELD_TRUST_PROXY=true` behind Caddy |
 | NAT lab `flock /tmp/netlab.lock` hangs after a case was killed mid-run | The killed case's `turnserver` inherits the lock fd. Kill the leftover `turnserver` before the next run |
 | Members could sign any server/role/channel mutation, and any self-signed `member_join` was accepted | `authorizeMutation` checks spec 11 permissions (`src/utils/permissions.ts`) and needs a join admission (spec 11 §4.1). Admit joiners only via `serversStore.admitMember` (never a raw `upsertMember` with peer-sent keys); a new server-level mutation type must be added to `SUPPORTED_TYPES` and the spec 11 §3.1 table, and its content must let it be attributed to one server (`serverId`) |
 | Live `edit` mutations sent with plaintext `newContent` | Send edits only through `messagesStore.sendEditMutation`: the wire mutation has no `newContent`/`sig`, they travel in `envelopes` (spec 08 §4.2). The receiver restores them with `openEditMutation` before `authorizeMutation`. A plaintext edit is rejected |

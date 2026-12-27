@@ -3,6 +3,7 @@ mod config;
 mod db;
 mod middleware;
 mod models;
+mod rate_limit;
 mod routes;
 mod schema;
 mod session;
@@ -13,7 +14,6 @@ use axum::{Router, routing::{get, post}};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tower_http::cors::CorsLayer;
-use tower_governor::{GovernorLayer, governor::GovernorConfigBuilder};
 
 #[tokio::main]
 async fn main() {
@@ -30,13 +30,6 @@ async fn main() {
     let config = config::Config::parse_from_env();
     let shared = Arc::new(state::ServerState::new(&config));
 
-    let governor_config = GovernorConfigBuilder::default()
-        .per_second(config.rate_limit_rps.into())
-        .burst_size(config.rate_limit_burst)
-        .finish()
-        .unwrap();
-    let rate_limit = GovernorLayer::new(governor_config);
-
     let app = Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/auth/challenge", post(auth::challenge))
@@ -51,7 +44,7 @@ async fn main() {
         .route("/invites/{code}", get(routes::invites::resolve_invite))
         .route("/turn/credentials", post(routes::turn::get_credentials))
         .route("/ws", get(ws::ws_handler))
-        .layer(rate_limit)
+        .layer(rate_limit::layer(&config))
         .layer(CorsLayer::permissive())
         .with_state(shared);
 
@@ -65,7 +58,21 @@ async fn main() {
         .expect("Server error");
 }
 
+/// Ctrl-C, or SIGTERM (sent by systemd and `docker stop`).
 async fn shutdown_signal() {
-    tokio::signal::ctrl_c().await.expect("ctrl-c listener failed");
+    let ctrl_c = async { tokio::signal::ctrl_c().await.expect("ctrl-c listener failed") };
+    #[cfg(unix)]
+    let terminate = async {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("SIGTERM listener failed")
+            .recv()
+            .await;
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
     tracing::info!("Shutting down gracefully");
 }

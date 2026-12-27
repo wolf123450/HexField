@@ -89,3 +89,11 @@ jobs:
       - name: cargo test
         working-directory: server
         run: cargo test
+
+      - name: Deployment files
+        working-directory: server/deploy
+        run: |
+          shellcheck ./*.sh
+          python3 -m unittest usage_test
+          docker run --rm -v "$PWD/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2 \
+            caddy validate --config /etc/caddy/Caddyfile

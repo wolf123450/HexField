@@ -1,0 +1,7 @@
+# HEXFIELD_DOMAIN is replaced by install.sh. Caddy gets and renews the
+# certificate for it, and redirects HTTP to HTTPS.
+HEXFIELD_DOMAIN {
+	# Caddy replaces any X-Forwarded-For sent by a client with the client's
+	# real address; the server uses it for its per-IP limit.
+	reverse_proxy 127.0.0.1:7700
+}
