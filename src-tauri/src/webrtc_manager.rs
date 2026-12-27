@@ -273,6 +273,10 @@ struct ConnState {
     /// This side yields when both sides offer at the same time.
     yields: bool,
     negotiation: Arc<Mutex<Negotiation>>,
+    /// Local audio track attached to this peer (None if mic not active).
+    audio_track: Arc<Mutex<Option<Arc<TrackLocalStaticSample>>>>,
+    /// Local video track attached to this peer (None if screen share not active).
+    video_track: Arc<Mutex<Option<Arc<TrackLocalStaticSample>>>>,
 }
 
 impl ConnState {
@@ -285,6 +289,8 @@ impl ConnState {
             restarting: Arc::new(AtomicBool::new(false)),
             yields,
             negotiation: Arc::new(Mutex::new(Negotiation::default())),
+            audio_track: Arc::new(Mutex::new(None)),
+            video_track: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -297,12 +303,8 @@ impl ConnState {
 
 struct PeerEntry {
     pc: Arc<RTCPeerConnection>,
-    /// Data channel slot, ICE gating and teardown flags (see `ConnState`).
+    /// Data channel slot, ICE gating, negotiation and local tracks (see `ConnState`).
     conn: ConnState,
-    /// Local audio track attached to this peer (None if mic not active).
-    audio_track: Arc<Mutex<Option<Arc<TrackLocalStaticSample>>>>,
-    /// Local video track attached to this peer (None if screen share not active).
-    video_track: Arc<Mutex<Option<Arc<TrackLocalStaticSample>>>>,
     /// Which quality tier this peer is currently receiving.
     video_quality_tier: Arc<Mutex<VideoQualityTier>>,
 }
@@ -312,8 +314,6 @@ impl PeerEntry {
         PeerEntry {
             pc,
             conn: conn.clone(),
-            audio_track: Arc::new(Mutex::new(None)),
-            video_track: Arc::new(Mutex::new(None)),
             video_quality_tier: Arc::new(Mutex::new(VideoQualityTier::default())),
         }
     }
@@ -817,6 +817,37 @@ impl WebRTCManager {
         Self::offer_if_owed(&entry.pc, peer_id, &entry.conn, &mut neg, app).await
     }
 
+    /// Relay policy: take local media off a relayed connection. Tracks can get
+    /// there because they were added before ICE chose a path, or because an ICE
+    /// restart moved a direct connection to the relay. Call before every offer
+    /// and answer, so that none announces them.
+    async fn drop_relayed_media(
+        pc: &RTCPeerConnection,
+        peer_id: &str,
+        conn: &ConnState,
+        neg: &mut Negotiation,
+    ) -> Result<(), String> {
+        if connection_type_of(pc).await != Some(ConnectionType::Relay) {
+            return Ok(());
+        }
+        for sender in pc.get_senders().await {
+            if sender.track().await.is_some() {
+                log::info!("[webrtc] {peer_id} is relayed: removing local media (relay policy)");
+                pc.remove_track(&sender)
+                    .await
+                    .map_err(|e| format!("remove_track from {peer_id}: {e}"))?;
+                neg.owed = true;
+            }
+        }
+        *conn.audio_track.lock().await = None;
+        *conn.video_track.lock().await = None;
+        // Media that was never in a description needs no offer to take it back.
+        if pc.get_transceivers().await.iter().all(|t| t.mid().is_none()) {
+            neg.owed = false;
+        }
+        Ok(())
+    }
+
     /// Send the owed offer, unless the PC can't make one yet. Called again after
     /// every completed offer/answer exchange and when the PC gets connected.
     async fn offer_if_owed(
@@ -826,6 +857,7 @@ impl WebRTCManager {
         neg: &mut Negotiation,
         app: &SharedSink,
     ) -> Result<(), String> {
+        Self::drop_relayed_media(pc, peer_id, conn, neg).await?;
         if !neg.owed {
             return Ok(());
         }
@@ -933,8 +965,9 @@ impl WebRTCManager {
                         Self::spawn_ice_restart(pc2, pid2, conn2, app2);
                     }
                     RTCPeerConnectionState::Connected => {
-                        // Tracks added while connecting. Spawned: this callback
-                        // must not wait for a negotiation step in progress.
+                        // Announce tracks added while connecting, or drop them if
+                        // the path is a relay. Spawned: this callback must not
+                        // wait for a negotiation step in progress.
                         tokio::spawn(async move {
                             let Some(pc) = pc2.upgrade() else { return };
                             let mut neg = conn2.negotiation.lock().await;
@@ -1304,6 +1337,7 @@ impl WebRTCManager {
             *hold = Some(Vec::new());
         }
         let result = async {
+            Self::drop_relayed_media(pc, peer_id, conn, &mut neg).await?;
             let options = RTCOfferOptions { ice_restart: true, ..Default::default() };
             let sdp = Self::make_offer(pc, conn, &mut neg, Some(options)).await?;
             conn.remote_desc_ready.store(false, Ordering::Release);
@@ -1510,7 +1544,10 @@ impl WebRTCManager {
             neg.owed = true;
         } else if sig_state == RTCSignalingState::HaveLocalOffer {
             log::info!("[webrtc] offer from {from} while ours is unanswered: waiting for the answer");
-            neg.parked_offer = Some(sdp);
+            // Offers can arrive out of order: keep the newest.
+            if neg.parked_offer.as_deref().is_none_or(|parked| sdp_version(&sdp) >= sdp_version(parked)) {
+                neg.parked_offer = Some(sdp);
+            }
             return Ok(());
         } else if sig_state != RTCSignalingState::Stable {
             return Err(format!("offer from {from} in signaling state {sig_state:?}"));
@@ -1534,6 +1571,8 @@ impl WebRTCManager {
         sdp: String,
         app: &SharedSink,
     ) -> Result<(), String> {
+        Self::drop_relayed_media(pc, from, conn, neg).await?;
+
         // An ICE restart offer brings new remote credentials, and candidates
         // for them can race this call (the frontend invokes concurrently):
         // queue them until the new description is in place.
@@ -1918,7 +1957,7 @@ impl WebRTCManager {
             read_sender_rtcp(sender);
 
             // Store a clone in the entry
-            *entry.audio_track.lock().await = Some(track.clone());
+            *entry.conn.audio_track.lock().await = Some(track.clone());
 
             Self::renegotiate(entry, peer_id, app).await?;
         }
@@ -1937,7 +1976,7 @@ impl WebRTCManager {
         let peers = self.peers.lock().await;
         for (peer_id, entry) in peers.iter() {
             // Clear the stored track
-            *entry.audio_track.lock().await = None;
+            *entry.conn.audio_track.lock().await = None;
 
             // Find and remove any audio senders
             let senders = entry.pc.get_senders().await;
@@ -1988,28 +2027,28 @@ impl WebRTCManager {
 
         // Add local audio track to the new peer if not already present
         if let Some(track) = local_audio {
-            let this_audio = entry.audio_track.lock().await;
+            let this_audio = entry.conn.audio_track.lock().await;
             if this_audio.is_none() {
                 drop(this_audio);
                 let track_local: Arc<dyn TrackLocal + Send + Sync> = track.clone();
                 let sender = entry.pc.add_track(track_local).await
                     .map_err(|e| format!("add_track audio to {peer_id}: {e}"))?;
                 read_sender_rtcp(sender);
-                *entry.audio_track.lock().await = Some(track);
+                *entry.conn.audio_track.lock().await = Some(track);
                 needs_reneg = true;
             }
         }
 
         // Add local video track to the new peer if not already present
         if let Some(track) = local_video {
-            let this_video = entry.video_track.lock().await;
+            let this_video = entry.conn.video_track.lock().await;
             if this_video.is_none() {
                 drop(this_video);
                 let track_local: Arc<dyn TrackLocal + Send + Sync> = track.clone();
                 let sender = entry.pc.add_track(track_local).await
                     .map_err(|e| format!("add_track video to {peer_id}: {e}"))?;
                 read_video_sender_rtcp(sender, media_manager.clone());
-                *entry.video_track.lock().await = Some(track);
+                *entry.conn.video_track.lock().await = Some(track);
                 needs_reneg = true;
                 // Force an IDR keyframe so the new peer can decode immediately
                 media_manager.request_keyframe();
@@ -2054,7 +2093,7 @@ impl WebRTCManager {
                 .map_err(|e| format!("add_video_track to {peer_id}: {e}"))?;
             read_video_sender_rtcp(sender, media_manager.clone());
 
-            *entry.video_track.lock().await = Some(track.clone());
+            *entry.conn.video_track.lock().await = Some(track.clone());
 
             Self::renegotiate(entry, peer_id, app).await?;
         }
@@ -2098,7 +2137,7 @@ impl WebRTCManager {
             let sender = entry.pc.add_track(track_local).await
                 .map_err(|e| format!("add_video_track_low to {peer_id}: {e}"))?;
             read_video_sender_rtcp(sender, media_manager.clone());
-            *entry.video_track.lock().await = Some(track_low.clone());
+            *entry.conn.video_track.lock().await = Some(track_low.clone());
             *entry.video_quality_tier.lock().await = VideoQualityTier::Low;
 
             Self::renegotiate(entry, peer_id, app).await?;
@@ -2122,6 +2161,10 @@ impl WebRTCManager {
         let peers = self.peers.lock().await;
         let entry = peers.get(peer_id)
             .ok_or_else(|| format!("peer not found: {peer_id}"))?;
+        if connection_type_of(&entry.pc).await == Some(ConnectionType::Relay) {
+            log::info!("[webrtc] video quality: {peer_id} is relayed, no media (relay policy)");
+            return Ok(());
+        }
 
         let current = *entry.video_quality_tier.lock().await;
         if current == tier {
@@ -2158,12 +2201,14 @@ impl WebRTCManager {
             let sender = entry.pc.add_track(track_local).await
                 .map_err(|e| format!("add_video_track to {peer_id}: {e}"))?;
             read_video_sender_rtcp(sender, media_manager.clone());
+        }
+        *entry.conn.video_track.lock().await = Some(new_track);
+        if !replaced {
             Self::renegotiate(entry, peer_id, app).await?;
         }
 
         // The two tiers are separate encodes: the viewer needs a keyframe of the new one.
         media_manager.request_keyframe();
-        *entry.video_track.lock().await = Some(new_track);
         *entry.video_quality_tier.lock().await = tier;
 
         log::info!("[webrtc] peer {peer_id} switched to {tier:?} quality tier");
@@ -2178,7 +2223,7 @@ impl WebRTCManager {
 
         let peers = self.peers.lock().await;
         for (peer_id, entry) in peers.iter() {
-            *entry.video_track.lock().await = None;
+            *entry.conn.video_track.lock().await = None;
 
             let senders = entry.pc.get_senders().await;
             for sender in senders {
@@ -2414,9 +2459,9 @@ m=application 9
     struct Signaling {
         /// While locked, nothing is delivered (signals still in flight).
         gate: Mutex<()>,
-        /// Deliver the next answer only after the offer that follows it, as
-        /// concurrent frontend calls can.
-        swap_answer: AtomicBool,
+        /// `(sender, event name)`: deliver the next such event only after the
+        /// offer that follows it, as concurrent frontend calls can.
+        overtaken: std::sync::Mutex<Option<(&'static str, &'static str)>>,
         offers: AtomicUsize,
     }
 
@@ -2440,9 +2485,15 @@ m=application 9
                     None => rx.recv().await,
                 };
                 let Some((name, p)) = next else { break };
-                if name == "webrtc_answer" && signaling.swap_answer.swap(false, Ordering::AcqRel) {
+                let overtaken = signaling
+                    .overtaken
+                    .lock()
+                    .unwrap()
+                    .take_if(|(sender, event)| *sender == from && *event == name)
+                    .is_some();
+                if overtaken {
                     let offer = loop {
-                        let event = rx.recv().await.expect("an offer after the answer");
+                        let event = rx.recv().await.expect("an offer after the overtaken signal");
                         if event.0 == "webrtc_offer" {
                             break event;
                         }
@@ -2508,8 +2559,8 @@ m=application 9
         }
     }
 
-    /// Alice (the offerer) has started to connect to bob.
-    async fn connecting_pair() -> Pair {
+    /// Alice and bob, not connected yet.
+    fn new_pair() -> Pair {
         let alice = test_manager();
         alice.set_local_user_id("alice".into());
         let bob = test_manager();
@@ -2522,7 +2573,12 @@ m=application 9
         let signaling = Arc::new(Signaling::default());
         let alice_events = pump(alice_rx, "alice", bob.clone(), bob_sink.clone(), media.clone(), signaling.clone());
         let bob_events = pump(bob_rx, "bob", alice.clone(), alice_sink.clone(), media.clone(), signaling.clone());
-        let pair = Pair { alice, bob, alice_sink, bob_sink, media, signaling, alice_events, bob_events };
+        Pair { alice, bob, alice_sink, bob_sink, media, signaling, alice_events, bob_events }
+    }
+
+    /// Alice (the offerer) has started to connect to bob.
+    async fn connecting_pair() -> Pair {
+        let pair = new_pair();
         with_timeout(pair.alice.create_offer("bob", &pair.media, &pair.alice_sink)).await.unwrap();
         pair
     }
@@ -2797,13 +2853,192 @@ m=application 9
         share_audio(&pair.bob, &pair.bob_sink).await;
         // Alice's own offer yields to bob's, so she offers right after answering.
         share_video(&pair.alice, &pair.alice_sink, &pair.media).await;
-        pair.signaling.swap_answer.store(true, Ordering::Release);
+        *pair.signaling.overtaken.lock().unwrap() = Some(("alice", "webrtc_answer"));
         drop(in_flight);
 
         assert_eq!(received_kinds(&mut pair.bob_events, 1).await, ["video"]);
         assert_eq!(received_kinds(&mut pair.alice_events, 1).await, ["audio"]);
         assert_settled(&pair.alice, "bob").await;
         assert_settled(&pair.bob, "alice").await;
+    }
+
+    /// Alice offers (v1), yields to bob's offer with an answer (v2) and offers
+    /// again (v3). They reach bob as v3, v1, v2: the old offer must not replace
+    /// the newer one that waits for the answer.
+    #[tokio::test]
+    async fn an_older_offer_does_not_replace_a_newer_parked_one() {
+        let mut pair = connected_pair().await;
+        *pair.signaling.overtaken.lock().unwrap() = Some(("alice", "webrtc_offer"));
+        let in_flight = pair.signaling.gate.lock().await;
+        share_audio(&pair.bob, &pair.bob_sink).await;
+        share_video(&pair.alice, &pair.alice_sink, &pair.media).await;
+        drop(in_flight);
+
+        assert_eq!(received_kinds(&mut pair.bob_events, 1).await, ["video"]);
+        assert_eq!(received_kinds(&mut pair.alice_events, 1).await, ["audio"]);
+        assert_settled(&pair.alice, "bob").await;
+        assert_settled(&pair.bob, "alice").await;
+    }
+
+    // ── Relay policy ───────────────────────────────────────────────────────
+
+    struct AnyUser;
+    impl webrtc::turn::auth::AuthHandler for AnyUser {
+        fn auth_handle(
+            &self,
+            username: &str,
+            realm: &str,
+            _src: std::net::SocketAddr,
+        ) -> Result<Vec<u8>, webrtc::turn::Error> {
+            Ok(webrtc::turn::auth::generate_auth_key(username, realm, "p"))
+        }
+    }
+
+    /// A TURN server on loopback; it stops when dropped.
+    async fn local_turn_server() -> (webrtc::turn::server::Server, RTCIceServer) {
+        use webrtc::turn::relay::relay_static::RelayAddressGeneratorStatic;
+        use webrtc::turn::server::{config::{ConnConfig, ServerConfig}, Server};
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let server = Server::new(ServerConfig {
+            conn_configs: vec![ConnConfig {
+                conn: Arc::new(socket),
+                relay_addr_generator: Box::new(RelayAddressGeneratorStatic {
+                    relay_address: addr.ip(),
+                    address: "127.0.0.1".to_owned(),
+                    net: Arc::new(webrtc::util::vnet::net::Net::new(None)),
+                }),
+            }],
+            realm: "test".to_owned(),
+            auth_handler: Arc::new(AnyUser),
+            channel_bind_timeout: Duration::from_secs(0),
+            alloc_close_notify: None,
+        })
+        .await
+        .unwrap();
+        (server, RTCIceServer { urls: vec![format!("turn:{addr}?transport=udp")], ..turn_server() })
+    }
+
+    /// Connect alice and bob while both already share voice and screen: the
+    /// tracks are added before ICE has chosen a path.
+    async fn pair_sharing_while_connecting(pair: &mut Pair) {
+        async fn share_early(mgr: &WebRTCManager, peer: &str, sink: &SharedSink, media: &Arc<MediaManager>) {
+            share_audio(mgr, sink).await;
+            share_video(mgr, sink, media).await;
+            assert_eq!(mgr.connection_type(peer).await, None, "too late: a path to {peer} is chosen");
+            assert!(entry_parts(mgr, peer).await.1.negotiation.lock().await.owed);
+        }
+
+        let gate = pair.signaling.gate.lock().await;
+        with_timeout(pair.alice.create_offer("bob", &pair.media, &pair.alice_sink)).await.unwrap();
+        share_early(&pair.alice, "bob", &pair.alice_sink, &pair.media).await;
+        drop(gate);
+        // Let the offer pass, then hold bob's answer.
+        with_timeout(async {
+            while !pair.bob.peers.lock().await.contains_key("alice") {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let gate = pair.signaling.gate.lock().await;
+        share_early(&pair.bob, "alice", &pair.bob_sink, &pair.media).await;
+        drop(gate);
+        assert!(next_named(&mut pair.alice_events, "webrtc_connected", Duration::from_secs(15)).await.is_some());
+        assert!(next_named(&mut pair.bob_events, "webrtc_connected", Duration::from_secs(15)).await.is_some());
+    }
+
+    async fn local_media(mgr: &WebRTCManager, peer: &str) -> usize {
+        let (pc, conn) = entry_parts(mgr, peer).await;
+        let mut count = 0;
+        for sender in pc.get_senders().await {
+            count += usize::from(sender.track().await.is_some());
+        }
+        let slots = [conn.audio_track.lock().await.is_some(), conn.video_track.lock().await.is_some()];
+        assert_eq!(slots.iter().filter(|s| **s).count(), count, "slots and senders to {peer} disagree");
+        count
+    }
+
+    #[tokio::test]
+    async fn tracks_added_while_connecting_reach_a_direct_peer() {
+        let mut pair = new_pair();
+        pair_sharing_while_connecting(&mut pair).await;
+        assert_eq!(received_kinds(&mut pair.bob_events, 2).await, ["audio", "video"]);
+        assert_eq!(received_kinds(&mut pair.alice_events, 2).await, ["audio", "video"]);
+        assert_settled(&pair.alice, "bob").await;
+        assert_settled(&pair.bob, "alice").await;
+        assert_eq!(local_media(&pair.alice, "bob").await, 2);
+        assert_eq!(local_media(&pair.bob, "alice").await, 2);
+    }
+
+    fn relayed_pair(turn: &RTCIceServer) -> Pair {
+        let pair = new_pair();
+        for mgr in [&pair.alice, &pair.bob] {
+            mgr.set_ice_servers(vec![turn.clone()]);
+            mgr.set_relay_only(true);
+        }
+        pair
+    }
+
+    /// Media that was already announced (as when an ICE restart moves a direct
+    /// connection to the relay) is stopped, and the peer is told.
+    #[tokio::test]
+    async fn announced_media_is_taken_off_a_relayed_connection() {
+        let (_server, turn) = local_turn_server().await;
+        let mut pair = relayed_pair(&turn);
+        with_timeout(pair.alice.create_offer("bob", &pair.media, &pair.alice_sink)).await.unwrap();
+        assert!(next_named(&mut pair.alice_events, "webrtc_connected", Duration::from_secs(15)).await.is_some());
+        assert!(next_named(&mut pair.bob_events, "webrtc_connected", Duration::from_secs(15)).await.is_some());
+
+        // Announce a track without the policy check.
+        let track = Arc::new(TrackLocalStaticSample::new(
+            RTCRtpCodecCapability { mime_type: "audio/opus".to_owned(), clock_rate: 48000, channels: 1, ..Default::default() },
+            "early".to_owned(),
+            "hexfield-stream".to_owned(),
+        ));
+        let (pc, conn) = entry_parts(&pair.alice, "bob").await;
+        pc.add_track(track.clone()).await.unwrap();
+        *conn.audio_track.lock().await = Some(track.clone());
+        feed(track);
+        let mut neg = conn.negotiation.lock().await;
+        let sdp = WebRTCManager::make_offer(&pc, &conn, &mut neg, None).await.unwrap();
+        pair.alice_sink.emit("webrtc_offer", OfferEvent { to: "bob".into(), sdp, relay_only: false }).unwrap();
+        drop(neg);
+
+        // The answer to that offer is the next point where the policy applies.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while pair.signaling.offers.load(Ordering::Acquire) < 3 {
+            assert!(tokio::time::Instant::now() < deadline, "the removal was never announced");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(local_media(&pair.alice, "bob").await, 0);
+        assert_eq!(pair.signaling.offers.load(Ordering::Acquire), 3, "one offer for the removal");
+        assert_settled(&pair.alice, "bob").await;
+        assert_settled(&pair.bob, "alice").await;
+        let offer = entry_parts(&pair.bob, "alice").await.0.remote_description().await.unwrap().sdp;
+        let audio = offer.split("m=audio").nth(1).expect("the audio section stays");
+        assert!(audio.contains("a=recvonly") || audio.contains("a=inactive"), "still announced: {audio}");
+    }
+
+    #[tokio::test]
+    async fn tracks_added_while_connecting_never_reach_a_relayed_peer() {
+        let (_server, turn) = local_turn_server().await;
+        let mut pair = relayed_pair(&turn);
+        pair_sharing_while_connecting(&mut pair).await;
+        assert_eq!(pair.alice.connection_type("bob").await, Some(ConnectionType::Relay));
+
+        let (at_bob, at_alice) = tokio::join!(
+            next_named(&mut pair.bob_events, "webrtc_track", Duration::from_secs(3)),
+            next_named(&mut pair.alice_events, "webrtc_track", Duration::from_secs(3)),
+        );
+        assert!(at_bob.is_none() && at_alice.is_none(), "media over the relay: {at_bob:?} {at_alice:?}");
+        assert_eq!(local_media(&pair.alice, "bob").await, 0);
+        assert_eq!(local_media(&pair.bob, "alice").await, 0);
+        assert_eq!(pair.signaling.offers.load(Ordering::Acquire), 1, "nothing to announce");
+        assert_settled(&pair.alice, "bob").await;
+        assert_settled(&pair.bob, "alice").await;
+        assert!(pair.alice.send("bob", "text".into()).await.unwrap());
+        assert!(next_named(&mut pair.bob_events, "webrtc_data", Duration::from_secs(5)).await.is_some());
     }
 
     #[test]

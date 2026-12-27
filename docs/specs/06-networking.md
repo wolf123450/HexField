@@ -98,7 +98,7 @@ emoji_sync/request         { serverId, emoji? }
 ping / pong
 ```
 
-**Renegotiation** (tracks added or removed, ICE restart) uses `signal_offer`/`signal_answer` on the existing PeerConnection. Changes made during a negotiation are announced together in one offer when it ends. When both sides offer at the same time, the lower user ID drops its offer, answers the other one and offers again. The version in the SDP `o=` line increases with every description a side sends; a receiver ignores one that is not newer than the last it applied.
+**Renegotiation** (tracks added or removed, ICE restart) uses `signal_offer`/`signal_answer` on the existing PeerConnection. Changes made during a negotiation are announced together in one offer when it ends. When both sides offer at the same time, the lower user ID drops its offer, answers the other one and offers again. The version in the SDP `o=` line increases with every description a side sends; a receiver ignores one that is not newer than the last it applied. On a relayed connection every offer and answer is preceded by removing local media (relay policy), because tracks can be added before ICE has chosen a path.
 
 **Graceful degradation**: on connection failure, app falls back to LAN + peer-relay. Banner shown: "Using direct connections — server unavailable." Reconnect uses exponential backoff (1s → max 60s).
 
