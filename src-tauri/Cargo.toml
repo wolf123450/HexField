@@ -148,6 +148,7 @@ tempfile = "3"
 # The version must match what Cargo.lock resolves, or cargo ignores the patch.
 [patch.crates-io]
 webrtc-sctp = { path = "patches/webrtc-sctp" }
+webrtc-ice = { path = "patches/webrtc-ice" }
 
 # Dev profile: use opt-level 1 globally to keep pixel-loop performance
 # (4K frame swap: ~1.9s at opt-0 → ~20ms at opt-1) while avoiding
