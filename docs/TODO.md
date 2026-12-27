@@ -364,8 +364,10 @@
     - [x] Spurious SCTP T3-rtx timeouts: webrtc-sctp `AckTimer` could not be restarted after it fired, so every second single message got no delayed SACK and the sender's T3-rtx fired. Patched (plus stale-timeout guard in both timers): delay 100ms, 30 pings: 14/13 T3 timeouts and 2 RTT samples → 0/0 and 28–29, 5 runs each
   - [x] 6b — Voice under impairment: probe `--media-secs` (synthetic Opus both ways; loss, jitter, RTCP round trip, pass/fail limits); lab rows `cone-fwd-voice`, `-lossy` (2% / 150 ms one way), `-slow` (512 kbit) are `pass`
     - [x] RTCP was never read, so webrtc-rs ignored receiver reports (no round-trip time). Read it for audio senders and receivers
-    - [ ] Voice playback has no jitter buffer and no loss concealment (`media_manager.rs` decodes packets in arrival order and skips missing ones), so 2% loss is audible as gaps. Add a small reorder/jitter buffer and Opus PLC/FEC
-    - [ ] Screen share never retransmits lost packets: RTCP is not read for video senders, so NACKs go unanswered. Needs a reorder buffer before the H.264 depacketizer first (late packets would corrupt the next frame), then `read_sender_rtcp` for video; no video lab row yet
+    - [x] Voice loss concealment: `voice_playout.rs` (adaptive jitter buffer, Opus in-band FEC and PLC); the lab voice rows also limit audible silence
+    - [x] Screen share loss recovery: `video_receive.rs` (reorder, wait for retransmits, skip to a keyframe), NACK and PLI answered by the sender, SRTP replay window 64 → 4096; lab rows `cone-fwd-screen`, `cone-fwd-screen-lossy`
+    - [ ] A renegotiation skipped because the PC is not `Stable` (`try_renegotiate` returns false) is never retried: a screen share started while voice is still negotiating never reaches that peer (seen 1 in 5 on the lossy link; the probe now waits)
+    - [ ] A keyframe request waits for the next captured frame, and Windows captures only on change, so a viewer who loses the picture of a static screen sees the old one until something moves. Re-encode the last frame instead
   - [ ] 7 — IPv6 endpoints in invites, double-NAT lab row, UPnP IPv6/PCP evaluation
   - [ ] 8 — Deploy default infra (GCP e2-micro + Caddy + Cloudflare TURN, needs 1.0) with usage alerts at 80% of free tiers; real-world validation across home / hotspot / guest Wi-Fi
 - [x] **Tests**

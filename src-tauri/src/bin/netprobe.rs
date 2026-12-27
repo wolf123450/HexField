@@ -30,7 +30,10 @@
 //! echo stage, as joining a voice channel does; the host answers with its own.
 //! `media.up` / `media.down` report loss and jitter as received, and the round
 //! trip from RTCP. `--max-loss-pct`, `--max-jitter-ms` and `--max-media-rtt-ms`
-//! turn them into pass/fail.
+//! turn them into pass/fail. The received voice also runs through the app's
+//! playout buffer, and `--max-silence-ms` limits the holes a listener would hear.
+//! With `--max-freeze-ms` the joiner also shares a synthetic screen (H.264), and
+//! the host must keep getting pictures; `media.video` has the result.
 //!
 //! Long-run mode (plan step 4): `--duration <s>` pings every
 //! `--ping-interval-ms` (default 1000) for that long and recovers like the app:
@@ -41,14 +44,14 @@
 //! the end of the run, and reports reconnects, ICE restarts and downtime.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hexfield_lib::event_sink::SharedSink;
 use hexfield_lib::lan::{self, LanPeers};
-use hexfield_lib::media_manager::MediaManager;
+use hexfield_lib::media_manager::{voice_encoder, MediaManager};
 use hexfield_lib::rendezvous::{self, SignalTxSlot};
 use hexfield_lib::webrtc_manager::WebRTCManager;
 use serde_json::{json, Value};
@@ -95,6 +98,10 @@ Usage: hexfield-netprobe --id <userId> [options]
   --max-loss-pct <p>     Voice: fail above this packet loss, either direction (default 100)
   --max-jitter-ms <n>    Voice: fail above this jitter, either direction (default no limit)
   --max-media-rtt-ms <n> Voice: fail above this RTCP round-trip time (default no limit)
+  --max-silence-ms <n>   Voice: fail if playout went silent for longer in total,
+                         either direction (default no limit)
+  --max-freeze-ms <n>    Also send synthetic video to the host for the same time;
+                         fail if its picture stood still for longer
   --timeout-secs <n>     Joiner: give up connecting after n s (default 30).
                          Host: exit after n s (default 0 = run until killed)
   --no-relay-retry       Do not re-offer relay-only when the first attempt stalls
@@ -223,6 +230,14 @@ fn parse_args() -> Result<Args, String> {
             "--max-media-rtt-ms" => {
                 args.media_limits.rtt_ms =
                     value("--max-media-rtt-ms")?.parse().map_err(|e| format!("--max-media-rtt-ms: {e}"))?
+            }
+            "--max-silence-ms" => {
+                args.media_limits.silence_ms =
+                    value("--max-silence-ms")?.parse().map_err(|e| format!("--max-silence-ms: {e}"))?
+            }
+            "--max-freeze-ms" => {
+                args.media_limits.freeze_ms =
+                    Some(value("--max-freeze-ms")?.parse().map_err(|e| format!("--max-freeze-ms: {e}"))?)
             }
             "--relay-only" => args.relay_only = true,
             "--expect-type" => {
@@ -376,6 +391,29 @@ struct Probe {
     voice: Option<tokio::task::JoinHandle<()>>,
     /// RTCP round-trip times, sampled once a second while voice is being sent.
     voice_rtts: Arc<std::sync::Mutex<Vec<f64>>>,
+    /// How the peer's video arrives here.
+    video_rx: Option<VideoRx>,
+    /// Synthetic video being sent (joiner), and the frames sent so far.
+    video: Option<tokio::task::JoinHandle<()>>,
+    video_sent: Arc<AtomicU64>,
+}
+
+/// Pictures decoded from the peer's video.
+struct VideoRx {
+    frames: u64,
+    last: Instant,
+    max_freeze: Duration,
+    /// `VideoReceiveStats` of the receive path.
+    stats: Value,
+}
+
+impl VideoRx {
+    fn frame(&mut self, now: Instant, stats: Value) {
+        self.frames += 1;
+        self.max_freeze = self.max_freeze.max(now - self.last);
+        self.last = now;
+        self.stats = stats;
+    }
 }
 
 impl Probe {
@@ -396,8 +434,20 @@ impl Probe {
         Ok(())
     }
 
-    fn stop_voice(&mut self) {
-        if let Some(task) = self.voice.take() {
+    /// Start sharing a synthetic screen, the way `media_start_screen_share` does.
+    async fn start_video(&mut self) -> Result<(), String> {
+        let track = self.mgr.add_video_track_to_all(&self.sink, &self.media).await?;
+        let (media, sent) = (self.media.clone(), self.video_sent.clone());
+        self.video = Some(tokio::spawn(async move {
+            if let Err(e) = send_video(&track, &media, &sent).await {
+                log::error!("[netprobe] synthetic video stopped: {e}");
+            }
+        }));
+        Ok(())
+    }
+
+    fn stop_media(&mut self) {
+        for task in [self.voice.take(), self.video.take()].into_iter().flatten() {
             task.abort();
         }
     }
@@ -411,6 +461,11 @@ impl Probe {
             "packets_sent": sent.as_ref().map(|s| s.packets_sent),
             "rtcp_lost": sent.as_ref().map(|s| s.packets_lost),
             "rtt_ms": median(&self.voice_rtts.lock().unwrap()),
+            "video": self.video_rx.as_ref().map(|v| json!({
+                "frames": v.frames,
+                "max_freeze_ms": v.max_freeze.as_millis() as u64,
+                "stats": v.stats,
+            })),
         })
     }
 
@@ -510,6 +565,16 @@ impl Probe {
                 }
             }
             "media_audio_stats" => self.audio_rx = Some(p),
+            "media_video_frame" => {
+                let now = Instant::now();
+                let rx = self.video_rx.get_or_insert(VideoRx {
+                    frames: 0,
+                    last: now,
+                    max_freeze: Duration::ZERO,
+                    stats: Value::Null,
+                });
+                rx.frame(now, p["stats"].clone());
+            }
             "lan_peer_lost" => return Some(ProbeEvent::RouteLost(s("userId"))),
             "webrtc_connected" => return Some(ProbeEvent::Connected(s("userId"))),
             "webrtc_disconnected" => return Some(ProbeEvent::Disconnected(s("userId"))),
@@ -524,7 +589,7 @@ impl Probe {
                         }
                     }
                     Some("probe_media_stop") => {
-                        self.stop_voice();
+                        self.stop_media();
                         let report = json!({ "type": "probe_media_report", "report": self.media_report(&from).await });
                         if let Err(e) = self.mgr.send(&from, report.to_string()).await {
                             log::warn!("[netprobe] media report to {from} failed: {e}");
@@ -592,11 +657,20 @@ struct MediaLimits {
     loss_pct: f64,
     jitter_ms: f64,
     rtt_ms: f64,
+    silence_ms: f64,
+    /// `Some`: also send video, and allow the picture to stand still this long.
+    freeze_ms: Option<u64>,
 }
 
 impl Default for MediaLimits {
     fn default() -> Self {
-        MediaLimits { loss_pct: 100.0, jitter_ms: f64::INFINITY, rtt_ms: f64::INFINITY }
+        MediaLimits {
+            loss_pct: 100.0,
+            jitter_ms: f64::INFINITY,
+            rtt_ms: f64::INFINITY,
+            silence_ms: f64::INFINITY,
+            freeze_ms: None,
+        }
     }
 }
 
@@ -608,7 +682,7 @@ const MIN_MEDIA_COVERAGE: f64 = 0.9;
 /// Send a tone as 20 ms Opus frames in real time, with the mic encoder's settings.
 async fn send_voice(track: &TrackLocalStaticSample) -> Result<(), String> {
     const FRAME: usize = 960;
-    let mut encoder = opus::Encoder::new(48000, opus::Channels::Mono, opus::Application::Voip).map_err(|e| e.to_string())?;
+    let mut encoder = voice_encoder().map_err(|e| e.to_string())?;
     let mut ticker = tokio::time::interval(Duration::from_millis(20));
     let mut encoded = vec![0u8; 4000];
     let mut n = 0usize;
@@ -628,6 +702,45 @@ async fn send_voice(track: &TrackLocalStaticSample) -> Result<(), String> {
             log::debug!("[netprobe] write_sample: {e}");
         }
     }
+}
+
+/// Send a moving picture as H.264 in real time: 640x360, 30 frames a second,
+/// about 1.5 Mbit/s, with keyframes only at the start and when a viewer asks.
+async fn send_video(track: &TrackLocalStaticSample, media: &MediaManager, sent: &AtomicU64) -> Result<(), String> {
+    const W: usize = 640;
+    const H: usize = 360;
+    const FPS: u32 = 30;
+    let config = openh264::encoder::EncoderConfig::new()
+        .max_frame_rate(openh264::encoder::FrameRate::from_hz(FPS as f32))
+        .bitrate(openh264::encoder::BitRate::from_bps(1_500_000))
+        .rate_control_mode(openh264::encoder::RateControlMode::Bitrate);
+    let mut encoder = openh264::encoder::Encoder::with_api_config(openh264::OpenH264API::from_source(), config)
+        .map_err(|e| e.to_string())?;
+    let frame_time = Duration::from_secs(1) / FPS;
+    let mut ticker = tokio::time::interval(frame_time);
+    let mut luma = vec![0u8; W * H];
+    let chroma = vec![128u8; W * H / 4];
+    for n in 0usize.. {
+        ticker.tick().await;
+        for (i, y) in luma.iter_mut().enumerate() {
+            let (col, row) = (i % W, i / W);
+            // Texture that scrolls, so every frame has something to encode.
+            *y = ((col + n * 3) ^ (row + n)) as u8;
+        }
+        if media.take_keyframe_request() {
+            encoder.force_intra_frame();
+        }
+        let yuv = openh264::formats::YUVSlices::new((&luma, &chroma, &chroma), (W, H), (W, W / 2, W / 2));
+        let data = encoder.encode(&yuv).map_err(|e| e.to_string())?.to_vec();
+        if data.is_empty() {
+            continue; // skipped by the rate control
+        }
+        sent.fetch_add(1, Ordering::Relaxed);
+        if let Err(e) = track.write_sample(&Sample { data: data.into(), duration: frame_time, ..Default::default() }).await {
+            log::debug!("[netprobe] write_sample (video): {e}");
+        }
+    }
+    Ok(())
 }
 
 /// Collect the RTCP round-trip time to `peer` once a second, forever.
@@ -658,6 +771,7 @@ fn judge_media(name: &str, sender: &Value, receiver: &Value, limits: &MediaLimit
     let rtt = sender["rtt_ms"].as_f64();
     let rx = &receiver["rx"];
     let num = |k: &str| rx[k].as_f64().unwrap_or(0.0);
+    let silence_ms = rx["playout"]["silent"].as_f64().unwrap_or(0.0) * 20.0;
     let mut problems = Vec::new();
     if sent == 0 || rx.is_null() {
         problems.push(format!("{name}: no audio arrived ({sent} packets sent)"));
@@ -671,6 +785,9 @@ fn judge_media(name: &str, sender: &Value, receiver: &Value, limits: &MediaLimit
         }
         if num("jitterMs") > limits.jitter_ms {
             problems.push(format!("{name}: jitter {:.1} ms > {} ms", num("jitterMs"), limits.jitter_ms));
+        }
+        if silence_ms > limits.silence_ms {
+            problems.push(format!("{name}: {silence_ms:.0} ms of silence > {} ms", limits.silence_ms));
         }
         match rtt {
             Some(ms) if ms > limits.rtt_ms => problems.push(format!("{name}: RTT {ms:.0} ms > {} ms", limits.rtt_ms)),
@@ -686,9 +803,35 @@ fn judge_media(name: &str, sender: &Value, receiver: &Value, limits: &MediaLimit
         "max_gap_ms": round(num("maxGapMs")),
         "rtcp_lost": sender["rtcp_lost"],
         "rtt_ms": rtt.map(round),
+        "silence_ms": silence_ms,
+        "playout": rx["playout"],
     });
     (summary, problems)
 }
+
+/// The video half: pictures the host decoded of the `sent` frames.
+fn judge_video(sent: u64, host: &Value, max_freeze_ms: u64) -> (Value, Vec<String>) {
+    let rx = &host["video"];
+    let mut problems = Vec::new();
+    if sent == 0 || rx.is_null() {
+        problems.push(format!("video: no picture arrived ({sent} frames sent)"));
+        return (json!({ "sent": sent }), problems);
+    }
+    let frames = rx["frames"].as_u64().unwrap_or(0);
+    let freeze = rx["max_freeze_ms"].as_u64().unwrap_or(0);
+    if (frames as f64) < sent as f64 * MIN_MEDIA_COVERAGE {
+        problems.push(format!("video: only {frames} of {sent} frames shown"));
+    }
+    if freeze > max_freeze_ms {
+        problems.push(format!("video: picture stood still for {freeze} ms > {max_freeze_ms} ms"));
+    }
+    (json!({ "sent": sent, "shown": frames, "max_freeze_ms": freeze, "stats": rx["stats"] }), problems)
+}
+
+/// How long to wait for the host's voice before video starts. Until it arrives
+/// the voice renegotiations are still running, and the manager skips the one for
+/// a track that is added meanwhile.
+const VIDEO_START_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Joiner's voice stage: send and receive for `secs`, then collect both halves.
 async fn run_voice(probe: &mut Probe, peer: &str, secs: u64, limits: &MediaLimits, result: &mut Value) -> bool {
@@ -696,9 +839,19 @@ async fn run_voice(probe: &mut Probe, peer: &str, secs: u64, limits: &MediaLimit
         result["error"] = json!(format!("start voice: {e}"));
         return false;
     }
+    if limits.freeze_ms.is_some() {
+        let give_up = Instant::now() + VIDEO_START_TIMEOUT;
+        while probe.audio_rx.is_none() && Instant::now() < give_up {
+            probe.next(Instant::now() + Duration::from_millis(100)).await;
+        }
+        if let Err(e) = probe.start_video().await {
+            result["error"] = json!(format!("start video: {e}"));
+            return false;
+        }
+    }
     let end = Instant::now() + Duration::from_secs(secs);
     while probe.next(end).await.is_some() {}
-    probe.stop_voice();
+    probe.stop_media();
     if let Err(e) = probe.mgr.send(peer, json!({ "type": "probe_media_stop" }).to_string()).await {
         result["error"] = json!(format!("media stop: {e}"));
         return false;
@@ -719,6 +872,11 @@ async fn run_voice(probe: &mut Probe, peer: &str, secs: u64, limits: &MediaLimit
     let (down, more) = judge_media("down", &host, &own, limits);
     problems.extend(more);
     result["media"] = json!({ "up": up, "down": down });
+    if let Some(max_freeze_ms) = limits.freeze_ms {
+        let (video, more) = judge_video(probe.video_sent.load(Ordering::Relaxed), &host, max_freeze_ms);
+        problems.extend(more);
+        result["media"]["video"] = video;
+    }
     if !problems.is_empty() {
         result["error"] = json!(problems.join("; "));
     }
@@ -1295,6 +1453,9 @@ async fn main() {
         audio_rx: None,
         voice: None,
         voice_rtts: Arc::default(),
+        video_rx: None,
+        video: None,
+        video_sent: Arc::default(),
     };
 
     if let Some(url) = &args.rendezvous {
@@ -1515,18 +1676,36 @@ mod tests {
 
     #[test]
     fn media_within_the_limits_passes() {
-        let limits = MediaLimits { loss_pct: 5.0, jitter_ms: 30.0, rtt_ms: 400.0 };
+        let limits = MediaLimits { loss_pct: 5.0, jitter_ms: 30.0, rtt_ms: 400.0, ..Default::default() };
         let (_, problems) = judge_media("up", &sender(1000, Some(300.0)), &receiver(990, 2.0, 8.0), &limits);
         assert!(problems.is_empty(), "{problems:?}");
     }
 
     #[test]
     fn each_broken_media_limit_is_reported() {
-        let limits = MediaLimits { loss_pct: 5.0, jitter_ms: 30.0, rtt_ms: 400.0 };
+        let limits = MediaLimits { loss_pct: 5.0, jitter_ms: 30.0, rtt_ms: 400.0, ..Default::default() };
         let (_, problems) = judge_media("up", &sender(1000, Some(500.0)), &receiver(500, 6.0, 31.0), &limits);
         assert_eq!(problems.len(), 4, "{problems:?}");
         let (_, problems) = judge_media("down", &sender(1000, None), &receiver(1000, 0.0, 1.0), &limits);
         assert_eq!(problems, ["down: no RTCP round-trip time"]);
+    }
+
+    #[test]
+    fn audible_silence_is_reported() {
+        let limits = MediaLimits { silence_ms: 100.0, ..Default::default() };
+        let mut rx = receiver(1000, 2.0, 8.0);
+        rx["rx"]["playout"] = json!({ "silent": 5 });
+        assert!(judge_media("up", &sender(1000, Some(1.0)), &rx, &limits).1.is_empty());
+        rx["rx"]["playout"] = json!({ "silent": 6 });
+        assert_eq!(judge_media("up", &sender(1000, Some(1.0)), &rx, &limits).1, ["up: 120 ms of silence > 100 ms"]);
+    }
+
+    #[test]
+    fn video_needs_most_frames_and_no_long_freeze() {
+        let host = |frames: u64, freeze: u64| json!({ "video": { "frames": frames, "max_freeze_ms": freeze } });
+        assert!(judge_video(900, &host(880, 500), 800).1.is_empty());
+        assert_eq!(judge_video(900, &host(500, 900), 800).1.len(), 2);
+        assert_eq!(judge_video(900, &json!({ "video": null }), 800).1.len(), 1);
     }
 
     #[test]

@@ -21,6 +21,10 @@ mod upnp;
 pub mod media_manager;
 #[cfg(feature = "native-media")]
 pub mod webrtc_manager;
+#[cfg(feature = "native-media")]
+mod video_receive;
+#[cfg(feature = "native-media")]
+mod voice_playout;
 
 use commands::archive_commands::*;
 use commands::attachment_commands::*;
