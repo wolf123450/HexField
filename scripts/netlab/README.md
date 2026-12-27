@@ -29,7 +29,8 @@ machine with root, including WSL2.
   reached, time to connect, the selected ICE candidate types (host, srflx or
   relay) and data-channel echo round-trip times.
 - **`netlab.sh`**: builds five network namespaces (two peers, two NAT routers and
-  a "public internet" namespace that runs coturn for STUN and TURN), sets the NAT
+  a "public internet" namespace that runs coturn for STUN and TURN; `double`
+  NAT adds a second router), sets the NAT
   type of each router, optionally adds a port forward and `tc netem` impairment,
   then runs a host probe and a joiner probe.
 - **`hexfield-server`** (`server/`): started on the "internet" for cases with
@@ -182,6 +183,10 @@ through `SSL_CERT_FILE` (set `LAB_CERT_FILE` to another CA file to see it refuse
 `forward=yes` forwards natA's TCP signal port to the host. This stands in for a
 successful UPnP mapping or a manual port forward. Without it, the joiner has only
 the host's LAN address, just like an invite created behind an unmapped NAT.
+
+A NAT type ending in `+v6` or `+v6open` adds public IPv6 on that side, behind a
+stateful firewall. When the host has it, the joiner also dials the host's IPv6
+address; only `+v6open` lets that connection in.
 
 ## Findings so far
 

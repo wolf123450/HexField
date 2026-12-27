@@ -65,7 +65,9 @@ const USAGE: &str = "\
 Usage: hexfield-netprobe --id <userId> [options]
 
   --listen-port <port>   Run the LAN signal server on this port (host role)
-  --connect <addr:port>  Dial a host's signal server (joiner role; needs --peer)
+  --connect <addr:port>  Dial a host's signal server (joiner role; needs --peer).
+                         Repeatable: all are dialed at once and the first to
+                         answer wins. IPv6 as [addr]:port
   --peer <userId>        The host's userId
   --rendezvous <url>     Authenticate with this hexfield-server (http://host:port)
                          and signal through its /ws. Host: no --listen-port needed.
@@ -113,7 +115,7 @@ Usage: hexfield-netprobe --id <userId> [options]
 struct Args {
     id: String,
     listen_port: Option<u16>,
-    connect: Option<(String, u16)>,
+    connect: Vec<lan::SignalEndpoint>,
     peer: Option<String>,
     rendezvous: Option<String>,
     dial_timeout_secs: u64,
@@ -144,7 +146,7 @@ fn parse_args() -> Result<Args, String> {
     let mut args = Args {
         id: String::new(),
         listen_port: None,
-        connect: None,
+        connect: Vec::new(),
         peer: None,
         rendezvous: None,
         dial_timeout_secs: 5,
@@ -182,7 +184,8 @@ fn parse_args() -> Result<Args, String> {
                 let v = value("--connect")?;
                 let (addr, port) = v.rsplit_once(':').ok_or("--connect expects addr:port")?;
                 let port = port.parse().map_err(|e| format!("--connect port: {e}"))?;
-                args.connect = Some((addr.to_string(), port));
+                let addr = addr.trim_start_matches('[').trim_end_matches(']').to_string();
+                args.connect.push(lan::SignalEndpoint { addr, port });
             }
             "--peer" => args.peer = Some(value("--peer")?),
             "--rendezvous" => args.rendezvous = Some(value("--rendezvous")?),
@@ -289,15 +292,15 @@ fn validate(args: &Args) -> Result<(), String> {
         if args.duration_secs.is_some() {
             return Err("--duration reconnects by re-signalling, which a manual exchange cannot do; drop --duration".into());
         }
-        if args.connect.is_some() || args.peer.is_some() {
+        if !args.connect.is_empty() || args.peer.is_some() {
             return Err("--offer-in takes the peer from the offer; drop --connect/--peer".into());
         }
         return Ok(());
     }
-    if args.connect.is_some() && args.peer.is_none() {
+    if !args.connect.is_empty() && args.peer.is_none() {
         return Err("--connect needs --peer".into());
     }
-    if args.peer.is_some() && args.connect.is_none() && args.rendezvous.is_none() {
+    if args.peer.is_some() && args.connect.is_empty() && args.rendezvous.is_none() {
         return Err("--peer needs --connect and/or --rendezvous".into());
     }
     let joiner = args.peer.is_some();
@@ -980,10 +983,10 @@ impl Outages {
 /// a direct dial (`redial`), re-dial the host's signal server if its route is
 /// gone; over the rendezvous server the connection stays up. Then a fresh
 /// offer (which replaces the old PC).
-async fn reconnect_attempt(probe: &Probe, peer: &str, redial: Option<&(String, u16)>) -> Result<(), String> {
-    if let Some((addr, port)) = redial {
+async fn reconnect_attempt(probe: &Probe, peer: &str, redial: Option<&Vec<lan::SignalEndpoint>>) -> Result<(), String> {
+    if let Some(endpoints) = redial {
         if !probe.lan_peers.lock().await.contains_key(peer) {
-            dial_lan(probe, peer, addr.clone(), *port, Instant::now() + Duration::from_secs(5)).await?;
+            dial_lan(probe, peer, endpoints.clone(), Instant::now() + Duration::from_secs(5)).await?;
         }
     }
     probe.mgr.create_offer(peer, &probe.media, &probe.sink).await
@@ -993,7 +996,7 @@ async fn reconnect_attempt(probe: &Probe, peer: &str, redial: Option<&(String, u
 async fn run_long_echo(
     probe: &mut Probe,
     peer: &str,
-    redial: Option<&(String, u16)>,
+    redial: Option<&Vec<lan::SignalEndpoint>>,
     opts: &EchoOpts,
     duration: Duration,
     result: &mut Value,
@@ -1111,7 +1114,7 @@ async fn run_joiner(
 
     // A long run re-dials the host after a reconnect when the join used the direct dial.
     let dial_target = match &signal {
-        JoinSignal::Dial { addr, port, .. } => Some((addr.clone(), *port)),
+        JoinSignal::Dial { endpoints, .. } => Some(endpoints.clone()),
         _ => None,
     };
     // 1. Signaling (direct dial, rendezvous or manual codes), then the offer.
@@ -1246,7 +1249,7 @@ async fn run_joiner(
 enum JoinSignal {
     /// Direct dial to the host's signal server, optionally falling back to the
     /// rendezvous connection (JoinView's order).
-    Dial { addr: String, port: u16, peer: String, rendezvous_fallback: bool, dial_timeout: Duration },
+    Dial { endpoints: Vec<lan::SignalEndpoint>, peer: String, rendezvous_fallback: bool, dial_timeout: Duration },
     /// Rendezvous only.
     Rendezvous { peer: String },
     /// Manual code exchange through files.
@@ -1271,10 +1274,10 @@ async fn join_signal(
             return Ok(peer);
         }
         JoinSignal::Rendezvous { peer } => (peer, true),
-        JoinSignal::Dial { addr, port, peer, rendezvous_fallback, dial_timeout } => {
-            result["endpoint"] = json!(format!("{addr}:{port}"));
+        JoinSignal::Dial { endpoints, peer, rendezvous_fallback, dial_timeout } => {
+            result["endpoint"] = json!(endpoints.iter().map(|e| format!("{}:{}", e.addr, e.port)).collect::<Vec<_>>().join(" "));
             let dial_deadline = if rendezvous_fallback { deadline.min(Instant::now() + dial_timeout) } else { deadline };
-            match dial_lan(probe, &peer, addr, port, dial_deadline).await {
+            match dial_lan(probe, &peer, endpoints, dial_deadline).await {
                 Ok(()) => (peer, false),
                 Err(e) if rendezvous_fallback => {
                     log::info!("[netprobe] direct dial failed ({e}); falling back to the rendezvous server");
@@ -1295,9 +1298,9 @@ async fn join_signal(
 }
 
 /// The same direct dial JoinView does via `lan_connect_peer`.
-async fn dial_lan(probe: &Probe, peer: &str, addr: String, port: u16, deadline: Instant) -> Result<(), String> {
+async fn dial_lan(probe: &Probe, peer: &str, endpoints: Vec<lan::SignalEndpoint>, deadline: Instant) -> Result<(), String> {
     let dial = lan::connect_to_lan_peer(
-        peer.to_string(), addr, port, probe.id.clone(), probe.lan_peers.clone(), probe.sink.clone(),
+        peer.to_string(), endpoints, probe.id.clone(), probe.lan_peers.clone(), probe.sink.clone(),
     );
     tokio::time::timeout_at(deadline.into(), dial).await.unwrap_or(Err("timed out".into()))?;
     // connect_to_lan_peer registers the route from a spawned task.
@@ -1444,7 +1447,11 @@ async fn main() {
 
     if let Some(port) = args.listen_port {
         match lan::start_lan_server(sink.clone(), lan_peers.clone(), port).await {
-            Ok(bound) => println!("{}", json!({ "event": "listening", "id": args.id, "port": bound })),
+            // `endpoints`: what the app would put in an invite.
+            Ok(bound) => println!(
+                "{}",
+                json!({ "event": "listening", "id": args.id, "port": bound, "endpoints": lan::local_endpoints(bound) }),
+            ),
             Err(e) => {
                 eprintln!("error: {e}");
                 std::process::exit(1);
@@ -1483,14 +1490,13 @@ async fn main() {
 
     let joiner = match (args.offer_in, args.answer_out, args.connect, args.peer) {
         (Some(offer_in), Some(answer_out), _, _) => Some(JoinSignal::Manual { offer_in, answer_out }),
-        (_, _, Some((addr, port)), Some(peer)) => Some(JoinSignal::Dial {
-            addr,
-            port,
+        (_, _, endpoints, Some(peer)) if !endpoints.is_empty() => Some(JoinSignal::Dial {
+            endpoints,
             peer,
             rendezvous_fallback: args.rendezvous.is_some(),
             dial_timeout: Duration::from_secs(args.dial_timeout_secs),
         }),
-        (_, _, None, Some(peer)) => Some(JoinSignal::Rendezvous { peer }),
+        (_, _, _, Some(peer)) => Some(JoinSignal::Rendezvous { peer }),
         _ => None,
     };
     let code = match joiner {
@@ -1522,7 +1528,7 @@ mod tests {
         Args {
             id: id.into(),
             listen_port: None,
-            connect: None,
+            connect: Vec::new(),
             peer: None,
             rendezvous: None,
             dial_timeout_secs: 5,
@@ -1566,7 +1572,7 @@ mod tests {
         assert!(validate(&manual_host).is_ok());
 
         let mut dial = args("joiner");
-        dial.connect = Some(("10.0.1.2".into(), 7800));
+        dial.connect = vec![lan::SignalEndpoint { addr: "10.0.1.2".into(), port: 7800 }];
         dial.peer = Some("host".into());
         assert!(validate(&dial).is_ok());
         dial.rendezvous = Some("http://r:7700".into());
@@ -1600,7 +1606,7 @@ mod tests {
         assert!(validate(&peer_only).is_err(), "--peer without a signal path");
 
         let mut connect_only = args("x");
-        connect_only.connect = Some(("h".into(), 1));
+        connect_only.connect = vec![lan::SignalEndpoint { addr: "h".into(), port: 1 }];
         assert!(validate(&connect_only).is_err(), "--connect without --peer");
 
         let mut both = args("x");
@@ -1670,7 +1676,7 @@ mod tests {
     #[test]
     fn validate_rejects_voice_in_a_long_run() {
         let mut a = args("joiner");
-        a.connect = Some(("10.0.1.2".into(), 7800));
+        a.connect = vec![lan::SignalEndpoint { addr: "10.0.1.2".into(), port: 7800 }];
         a.peer = Some("host".into());
         a.media_secs = Some(20);
         assert!(validate(&a).is_ok());

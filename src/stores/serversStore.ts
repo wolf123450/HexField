@@ -818,15 +818,12 @@ export const useServersStore = defineStore('servers', () => {
     const admit = await admitMember(capsule)
     if (!admit.ok) throw new Error(`Cannot admit ${capsule.displayName}: ${admit.reason}`)
 
-    // Connect to the joiner's LAN endpoints and send the manifest
-    for (const ep of capsule.endpoints) {
-      try {
-        await invoke('lan_connect_peer', { userId: capsule.userId, addr: ep.addr, port: ep.port })
-        await networkStore.connectToPeer(capsule.userId)
-        await networkStore.waitForPeer(capsule.userId, 10000)
-        break
-      } catch { /* try next endpoint */ }
-    }
+    // Connect to the joiner's endpoints and send the manifest
+    try {
+      await invoke('lan_connect_peer', { userId: capsule.userId, endpoints: capsule.endpoints })
+      await networkStore.connectToPeer(capsule.userId)
+      await networkStore.waitForPeer(capsule.userId, 10000)
+    } catch { /* unreachable directly: the manifest below may still go through an existing connection */ }
 
     const server = servers.value[capsule.serverId]
     if (server) {

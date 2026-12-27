@@ -29,6 +29,13 @@
 #   webonly    cone, but only TCP 443 gets out, plus the lab's hexfield-server
 #              port, which stands in for a server behind wss://…:443
 #              (≈ strict corporate / guest Wi-Fi)
+#   double     cone behind a second cone NAT (hf-ispA/hf-ispB, 100.64.x.0/24
+#              between the two): a router plugged into the provider's router, or
+#              a port-preserving CGNAT
+# Any type except `double` can end in +v6 or +v6open, which adds IPv6 next to IPv4
+# (peerA 2001:db8:1::2, peerB 2001:db8:2::2, no NAT):
+#   +v6        the router's firewall only lets replies in (the usual default)
+#   +v6open    it also lets the host's signal port in
 # --forward-host adds a TCP port forward on natA to the host's signal port,
 # standing in for a successful UPnP mapping or a manual port forward.
 #
@@ -88,7 +95,7 @@ SIGNAL_PORT=7800
 RDV_URL=http://198.51.100.1:7700
 TURN_USER=lab
 TURN_PASS=lab-secret
-NS=(hf-pub hf-natA hf-natB hf-peerA hf-peerB)
+NS=(hf-pub hf-natA hf-natB hf-peerA hf-peerB hf-ispA hf-ispB)
 
 nsx() { local ns=$1; shift; ip netns exec "$ns" "$@"; }
 
@@ -128,6 +135,53 @@ setup_nat() { # setup_nat <ns> <type>
   nsx "$ns" iptables -A INPUT -i wan -j DROP
 }
 
+# connect_side <A|B>: put a side's router on the "internet", behind a second
+# router when its NAT type is `double`.
+connect_side() { # connect_side <A|B> <type>
+  local side=$1 type=$2 n=1
+  [[ $side == B ]] && n=2
+  local wan_ip=198.51.100.$((n + 1)) edge=hf-nat$side
+  if [[ $type == double ]]; then
+    edge=hf-isp$side
+    link "$edge" lan "100.64.$n.1/24" "hf-nat$side" wan "100.64.$n.2/24"
+    nsx "hf-nat$side" ip route add default via "100.64.$n.1"
+  fi
+  link hf-pub "pub$side" - "$edge" wan "$wan_ip/24"
+  nsx hf-pub ip link set "pub$side" master inet
+  nsx "$edge" ip route add default via 198.51.100.1
+  link "hf-nat$side" lan "10.0.$n.1/24" "hf-peer$side" eth0 "10.0.$n.2/24"
+  nsx "hf-peer$side" ip route add default via "10.0.$n.1"
+
+  if [[ $type == double ]]; then
+    setup_nat "hf-isp$side" cone
+    setup_nat "hf-nat$side" cone
+  else
+    setup_nat "hf-nat$side" "${type%%+*}"
+  fi
+  case $type in
+    *+v6) setup_v6 "$side" "$n" closed ;;
+    *+v6open) setup_v6 "$side" "$n" open ;;
+    *+*) log "unknown NAT type: $type"; exit 2 ;;
+  esac
+}
+
+# setup_v6: public IPv6 for one side, behind the router's stateful firewall.
+setup_v6() { # setup_v6 <A|B> <1|2> <closed|open>
+  local nat=hf-nat$1 peer=hf-peer$1 n=$2
+  # nodad: usable at once, without the 1-2 s duplicate address check.
+  nsx "$nat" sysctl -qw net.ipv6.conf.all.disable_ipv6=0 net.ipv6.conf.all.forwarding=1
+  nsx "$peer" sysctl -qw net.ipv6.conf.all.disable_ipv6=0
+  nsx "$nat" ip addr add "2001:db8:ff::$((n + 1))/64" dev wan nodad
+  nsx "$nat" ip addr add "2001:db8:$n::1/64" dev lan nodad
+  nsx "$peer" ip addr add "2001:db8:$n::2/64" dev eth0 nodad
+  nsx "$peer" ip -6 route add default via "2001:db8:$n::1"
+  nsx "$nat" ip -6 route add "2001:db8:$((3 - n))::/64" via "2001:db8:ff::$((4 - n))"
+  nsx "$nat" ip6tables -P FORWARD DROP
+  nsx "$nat" ip6tables -A FORWARD -i lan -o wan -j ACCEPT
+  nsx "$nat" ip6tables -A FORWARD -i wan -o lan -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+  [[ $3 == closed ]] || nsx "$nat" ip6tables -A FORWARD -i wan -o lan -p tcp --dport "$SIGNAL_PORT" -j ACCEPT
+}
+
 cmd_down() {
   pkill -f "turnserver.*netlab" 2>/dev/null || true
   for ns in "${NS[@]}"; do
@@ -159,25 +213,13 @@ cmd_up() {
   nsx hf-pub ip link add inet type bridge
   nsx hf-pub ip addr add 198.51.100.1/24 dev inet
   nsx hf-pub ip link set inet up
-  link hf-pub  pubA -           hf-natA  wan 198.51.100.2/24
-  link hf-pub  pubB -           hf-natB  wan 198.51.100.3/24
-  nsx hf-pub ip link set pubA master inet
-  nsx hf-pub ip link set pubB master inet
   if [[ $pub_route == yes ]]; then
     nsx hf-pub ip link add void type dummy
     nsx hf-pub ip link set void up
     nsx hf-pub ip route add default dev void
   fi
-  link hf-natA lan  10.0.1.1/24 hf-peerA eth0 10.0.1.2/24
-  link hf-natB lan  10.0.2.1/24 hf-peerB eth0 10.0.2.2/24
-
-  nsx hf-natA ip route add default via 198.51.100.1
-  nsx hf-natB ip route add default via 198.51.100.1
-  nsx hf-peerA ip route add default via 10.0.1.1
-  nsx hf-peerB ip route add default via 10.0.2.1
-
-  setup_nat hf-natA "$nat_a"
-  setup_nat hf-natB "$nat_b"
+  connect_side A "$nat_a"
+  connect_side B "$nat_b"
 
   if [[ $forward == yes ]]; then
     nsx hf-natA iptables -t nat -A PREROUTING -i wan -p tcp --dport "$SIGNAL_PORT" \
@@ -318,6 +360,10 @@ cmd_case() { # see usage
   # otherwise the joiner is left with the host's LAN address (what JoinView tries).
   local endpoint="10.0.1.2:$SIGNAL_PORT"
   [[ $forward == yes ]] && endpoint="198.51.100.2:$SIGNAL_PORT"
+  local dial_args=(--connect "$endpoint" --peer host)
+  # A host with IPv6 puts that address in the invite too. A closed firewall
+  # drops the attempt, as in real life.
+  [[ $nat_a == *+v6* ]] && dial_args+=(--connect "[2001:db8:1::2]:$SIGNAL_PORT")
 
   local pcap_pid=""
   if [[ ${PCAP:-0} == 1 ]]; then
@@ -330,7 +376,7 @@ cmd_case() { # see usage
 
   # Signaling arguments per side. The host keeps its LAN signal server in
   # every mode, like the app.
-  local host_signal=(--listen-port "$SIGNAL_PORT") joiner_signal=(--connect "$endpoint" --peer host)
+  local host_signal=(--listen-port "$SIGNAL_PORT") joiner_signal=("${dial_args[@]}")
   local ready="listening"
   export SSL_CERT_FILE="${LAB_CERT_FILE:-$OUT/tls/cert.pem}"
   case $signal in
@@ -434,6 +480,14 @@ cmd_case() { # see usage
 #   *-voice-*, *-screen* → voice quality limits (step 6b); see "Voice rows" above
 #   udpblock-* / web-only-* → networks that block UDP (step 5): only TURN over TCP
 #                          or TLS (turns: on 443) gets through; UDP TURN fails
+#   double-*             → a second router on one or both sides (step 7). Hole
+#                          punching still works through two cone NATs
+#   v6-*                 → both have IPv6 (step 7). symmetric NAT on both sides with
+#                          STUN only never connects over IPv4 (symA-symB-fwd-stun), so
+#                          a pass there means IPv6 carried it; type `lan` = both ends
+#                          use their own address, no NAT. `-invite`: the joiner reaches
+#                          the host's IPv6 invite address. `-joiner-only`: the host has
+#                          no IPv6 and everything must still work over IPv4
 CASES=(
   "cone-fwd-stun             cone      cone      yes stun  -                         pass direct"
   "cone-nofwd-stun           cone      cone      no  stun  -                         fail -"
@@ -461,6 +515,11 @@ CASES=(
   "cone-fwd-voice-slow       cone      cone      yes stun  delay_40ms_rate_512kbit   pass direct route lan voice:1:15:250:100"
   "cone-fwd-screen           cone      cone      yes stun  -                         pass direct route lan voice:0.5:10:50:100:500"
   "cone-fwd-screen-lossy     cone      cone      yes stun  delay_75ms_10ms_loss_1%   pass direct route lan voice:5:30:400:100:1000"
+  "double-fwd-stun           cone      double    yes stun  -                         pass direct"
+  "double-both-nofwd-rdv     double    double    no  stun  -                         pass direct route rdv"
+  "v6-symA-symB-nofwd-rdv    symmetric+v6 symmetric+v6 no stun -                    pass lan    route rdv"
+  "v6-symA-symB-invite       symmetric+v6open symmetric+v6 no stun -                pass lan"
+  "v6-joiner-only-fwd-stun   cone      cone+v6   yes stun  -                         pass direct"
   "udpblock-fwd-turn         cone      udpblock  yes turn  -                         fail -"
   "udpblock-fwd-turn-tcp     cone      udpblock  yes turn-tcp -                      pass relay"
   "web-only-rdv-turns        cone      webonly   no  turns -                         pass relay  route rdv"

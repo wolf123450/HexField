@@ -23,6 +23,8 @@ optional, and the app always tries the direct path first.
 | TURN, all candidate types, symmetric NAT | ✅ ~2.1 s (after 3b) | Was a lab artifact (3b). If the TURN server stops relaying, the offerer retries relay-only after 15 s (3a, ~17 s) |
 | Cone ↔ cone at 3% loss / relay at 2% loss | ✅ cone 3% loss (399/400, 6a); ✅ relay 2% loss (20/20, 6a) | Patched in 6a: webrtc-ice sends lost STUN requests again; SCTP SACK desync and delayed ack. DTLS final-flight loss fixed in webrtc 0.17.5 |
 | Voice at 2% loss / 150 ms one way, and at 512 kbit | ✅ (6b) | Loss ~2%, jitter ~10 ms, round trip ~300 ms; no audible silence. Screen share at 2% loss: every lost packet recovered, longest freeze ~0.5 s |
+| Second router on one or both sides (double NAT, both port-preserving) | ✅ ~0.7 s / ~5.7 s via rendezvous (step 7) | Hole punching works through both NATs |
+| Both sides have IPv6 | ✅ even with symmetric NAT on IPv4 and no TURN (step 7) | No NAT on IPv6: both use their own address. Joining without a rendezvous server also needs the host's router to let the IPv6 connection in |
 | UDP blocked (corporate / guest Wi-Fi) | ✅ ~2.1 s (TURN over TCP), ~7 s via rendezvous with only TCP 443 (step 5) | TURN over TCP/TLS since webrtc 0.17.5. Needs a TURN server with a `turns:` URL on port 443 |
 
 ## Connection ladder after this plan
@@ -30,7 +32,7 @@ optional, and the app always tries the direct path first.
 The app tries each rung in order and stops at the first one that works:
 
 1. **LAN**: mDNS discovery, direct signaling (exists)
-2. **Direct WAN**: invite endpoint reachable via UPnP or a port forward (exists)
+2. **Direct WAN**: invite endpoint reachable via UPnP, a port forward or public IPv6 (exists). Rungs 1 and 2 are dialed at the same time
 3. **Manual code exchange**: offer/answer codes pasted by the users; no server (step 1b)
 4. **Rendezvous signaling**: offer/answer via the rendezvous server (step 1)
 5. **TURN relay**: relayed over UDP for symmetric NAT / CGNAT (steps 2–3); text, sync and image previews only (Relay policy)
@@ -635,11 +637,30 @@ signaling all ride on the data channel, and it stalls at 2–3% loss today.
 
 ### 7. IPv6, double NAT, UPnP edges
 
-- Invite endpoints: include global IPv6 addresses. UPnP is IPv4-only
-  (`signal_commands.rs:280`); consider PCP/NAT-PMP later.
-- Lab rows: double NAT (a second NAT namespace in front of `hf-natB`); IPv6
-  dual-stack host candidates. An IPv6-only / NAT64 row is optional because the
-  setup is complex.
+✅ Done.
+
+- **IPv6 in invites and join capsules:** `lan_get_local_addrs` adds the public
+  IPv6 address as a `direct` endpoint (Teredo and 6to4 tunnels are left out),
+  and the signal server listens on IPv4 and IPv6 with one socket.
+- **All addresses are dialed at once** (`lan.rs` `dial_first`) and the first to
+  answer is used, with an 8 s limit. Before, each address was tried in turn, and
+  one that never answers cost 20 s or more.
+- **UPnP behind a second NAT:** nothing changed. The mapped port usually cannot
+  be reached then, but it can when the outer router forwards everything to the
+  inner one (DMZ), so the invite still offers it. A dead address costs little
+  now that all are dialed at once.
+- **Signal server:** it keeps listening after an accept error (before, one error
+  stopped it until restart), and drops clients that do not say who they are
+  within 10 s.
+- **Lab rows** (`pass`): `double-fwd-stun`, `double-both-nofwd-rdv`,
+  `v6-symA-symB-nofwd-rdv`, `v6-symA-symB-invite`, `v6-joiner-only-fwd-stun`;
+  20/20 each. The build before this step fails `v6-symA-symB-invite`.
+- **Limit:** most home routers block incoming IPv6 connections by default. The
+  IPv6 invite address then does not work, but a call set up through the
+  rendezvous server still goes directly over IPv6.
+- **Not done:** opening the router's firewall for IPv6 (PCP, or UPnP
+  `AddPinhole`), which would remove that limit for routers that support it; an
+  IPv6-only / NAT64 lab row.
 
 ### 8. Real-world validation
 

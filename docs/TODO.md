@@ -369,7 +369,8 @@
     - [x] A renegotiation skipped because the PC was not `Stable` was never retried (a screen share started while voice was still negotiating never reached that peer), and simultaneous offers left both sides waiting (webrtc-rs has no working rollback). The manager now remembers the owed offer and sends one when the negotiation ends; the lower user ID yields on glare
     - [x] Relay policy on a changing path: tracks added while connecting were sent over TURN. Local media is now taken off a relayed connection, a changed path is reported to the frontend (`webrtc_connection_type`), and the tracks come back when the path is direct again
     - [ ] A keyframe request waits for the next captured frame, and Windows captures only on change, so a viewer who loses the picture of a static screen sees the old one until something moves. Re-encode the last frame instead
-  - [ ] 7 — IPv6 endpoints in invites, double-NAT lab row, UPnP IPv6/PCP evaluation
+  - [x] 7 — IPv6 endpoints in invites, all invite addresses dialed at once, double-NAT and IPv6 lab rows
+  - [ ] 7 follow-up — open the router firewall for IPv6 (PCP or UPnP `AddPinhole`); optional IPv6-only / NAT64 lab row
   - [ ] 8 — Deploy default infra (GCP e2-micro + Caddy + Cloudflare TURN, needs 1.0) with usage alerts at 80% of free tiers; real-world validation across home / hotspot / guest Wi-Fi
 - [x] **Tests**
   - [x] `detectNATType()` returns expected type for full-cone, port-restricted, and symmetric setups (mock STUN)

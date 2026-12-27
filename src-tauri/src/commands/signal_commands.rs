@@ -160,15 +160,14 @@ pub async fn lan_start(
     Ok(port)
 }
 
-/// Connect directly to another peer's LAN signal server.
-/// After this call, `signal_send` will route to this peer via the direct
+/// Connect directly to another peer's LAN signal server, at whichever of its
+/// `endpoints` answers first (all are dialed at once). After this call, `signal_send` will route to this peer via the direct
 /// WS connection instead of going through the rendezvous server.
 #[cfg(not(mobile))]
 #[tauri::command]
 pub async fn lan_connect_peer(
     user_id: String,
-    addr: String,
-    port: u16,
+    endpoints: Vec<lan::SignalEndpoint>,
     app_handle: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
@@ -184,15 +183,15 @@ pub async fn lan_connect_peer(
 
     lan::connect_to_lan_peer(
         user_id,
-        addr,
-        port,
+        endpoints,
         local_user_id,
         Arc::clone(&state.lan_peers),
         crate::event_sink::from_app(&app_handle),
     ).await
 }
 
-/// Return the local IP address and LAN signal port for embedding in invite links.
+/// Return the addresses of our signal server for embedding in invite links:
+/// the LAN address and, if there is one, the public IPv6 address.
 /// Returns an empty array if LAN is not started yet.
 #[cfg(not(mobile))]
 #[tauri::command]
@@ -201,12 +200,7 @@ pub fn lan_get_local_addrs(state: State<AppState>) -> Result<Vec<serde_json::Val
     if port == 0 {
         return Ok(vec![]);
     }
-    let addr = lan::get_primary_local_ip();
-    Ok(vec![serde_json::json!({
-        "type": "lan",
-        "addr": addr.to_string(),
-        "port": port,
-    })])
+    Ok(lan::local_endpoints(port))
 }
 
 // ── UPnP commands (desktop only) ─────────────────────────────────────────
