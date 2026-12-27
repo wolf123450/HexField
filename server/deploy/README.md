@@ -33,7 +33,9 @@ for it until your first bill shows otherwise.
 
 **The alerts do not stop anything.** Anyone can create a HexField identity and
 get TURN credentials from the server, so a misuse of the relay can cost money. To
-stop all relay traffic at once, delete the TURN key in the Cloudflare dashboard.
+stop it, delete the TURN key in the Cloudflare dashboard. Nobody can then get new
+credentials, but open relays may continue for a while, so check that the traffic
+stops.
 
 ## You need
 
@@ -56,6 +58,9 @@ example $5 per month. GCP then sends you an email when the costs reach it.
 cd server/deploy
 PROJECT=your-project-id ./gcp-create.sh
 ```
+
+If the zone has no free `e2-micro`, run it again with another one, for example
+`ZONE=us-central1-b`, and use that zone in step 3 too.
 
 The script prints the VM's IP address. Create a DNS **A record** for your domain
 with that address. If the DNS is at Cloudflare, set the record to **DNS only**
@@ -124,7 +129,7 @@ curl https://rendezvous.example.com/health
 ```
 
 This must print `ok`. Then enter `https://rendezvous.example.com` in the app under
-**Settings > Privacy** on two computers, and join through an invite.
+**Settings > Network** on two computers, and join through an invite.
 
 ## Update the server
 

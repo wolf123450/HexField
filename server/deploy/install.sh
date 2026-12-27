@@ -46,8 +46,9 @@ fi
 install -m 755 hexfield-server /usr/local/bin/hexfield-server
 install -D -m 644 usage.py /usr/local/lib/hexfield/usage.py
 install -m 644 hexfield-server.service hexfield-usage.service hexfield-usage.timer /etc/systemd/system/
-sed "s/^HEXFIELD_DOMAIN /$domain /" Caddyfile >/etc/caddy/Caddyfile
-caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+sed "s/^HEXFIELD_DOMAIN /$domain /" Caddyfile >/etc/caddy/Caddyfile.new
+caddy validate --config /etc/caddy/Caddyfile.new --adapter caddyfile
+mv /etc/caddy/Caddyfile.new /etc/caddy/Caddyfile
 
 systemctl daemon-reload
 systemctl enable hexfield-server hexfield-usage.timer caddy

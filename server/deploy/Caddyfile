@@ -1,3 +1,14 @@
+{
+	# The firewall opens TCP only, so no HTTP/3.
+	servers {
+		protocols h1 h2
+	}
+	# These loggers write client IP addresses.
+	log default {
+		exclude http.log.error http.handlers.reverse_proxy
+	}
+}
+
 # HEXFIELD_DOMAIN is replaced by install.sh. Caddy gets and renews the
 # certificate for it, and redirects HTTP to HTTPS.
 HEXFIELD_DOMAIN {

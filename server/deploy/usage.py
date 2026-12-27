@@ -3,7 +3,8 @@
 
 Runs hourly from hexfield-usage.timer. Checks the VM's outbound traffic, the
 Cloudflare TURN traffic and the number of open client connections. Each alert
-is sent once per month, connection alerts once per day.
+is sent once per month, connection alerts once per day. With ALERT_PERCENT=0
+(a test) every run sends all alerts.
 """
 
 import datetime
@@ -130,6 +131,9 @@ def check(state, now, env, notify, *, boot, counter, count, turn):
         for level in (100, percent):
             if share >= level:
                 text = f"HexField: {name} is at {share:.0f}% of {limit:g} {unit}. {advice}".strip()
+                if level <= 0:
+                    notify(text)
+                    break
                 alert_once(state, f"{key}-{level:g}", period, text, notify)
                 # Going straight past 100% must not send the lower alert later.
                 state["sent"][f"{key}-{percent:g}"] = period
@@ -153,8 +157,8 @@ def check(state, now, env, notify, *, boot, counter, count, turn):
             ok = False
         else:
             compare("turn", "TURN traffic this month", used, float(env.get("TURN_LIMIT_GB") or 1000), "GB", month,
-                    "Above the limit Cloudflare charges per GB. To stop it at once, delete the TURN key in the "
-                    "Cloudflare dashboard; relayed connections then drop.")
+                    "Above the limit Cloudflare charges per GB. To stop it, delete the TURN key in the Cloudflare "
+                    "dashboard, then check that the traffic stops: open relays may continue for a while.")
     else:
         print("TURN traffic: not checked (CF_ACCOUNT_ID or CF_ANALYTICS_TOKEN is empty)")
     return ok
@@ -166,21 +170,38 @@ def save(path, state):
     temp.replace(path)
 
 
+def load(path):
+    """The saved state, and an error text if it could not be read."""
+    try:
+        return (json.loads(path.read_text()) if path.exists() else {}), None
+    except ValueError as error:
+        return {}, f"{path} is damaged, counting starts again: {error}"
+
+
 def main():
     env = os.environ
     path = pathlib.Path(env.get("STATE_DIRECTORY", "."), "usage.json")
-    state = json.loads(path.read_text()) if path.exists() else {}
+    state, problem = load(path)
     now = datetime.datetime.now(datetime.timezone.utc)
 
     def notify(text):
         send(text, env.get("ALERT_URL"), env.get("ALERT_FORMAT"))
 
+    ok = False
     try:
         ok = check(state, now, env, notify, boot=boot_id(), counter=tx_bytes(),
                    count=connections(int(env.get("HEXFIELD_PORT") or 7700)),
                    turn=lambda: turn_egress(env["CF_ACCOUNT_ID"], env["CF_ANALYTICS_TOKEN"], now))
+    except Exception as error:
+        problem = f"{type(error).__name__}: {error}"
+    try:
+        if problem:
+            ok = False
+            print(problem, file=sys.stderr)
+            alert_once(state, "check-failed", now.strftime("%Y-%m-%d"),
+                       "HexField: the usage check failed. See: journalctl -u hexfield-usage", notify)
     finally:
-        # Also after a failed alert: the traffic is counted, the alert is
+        # Also after a failed alert: the traffic is counted, and the alert is
         # tried again in the next run.
         save(path, state)
     return 0 if ok else 1

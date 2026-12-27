@@ -63,7 +63,7 @@ async fn handle_socket(socket: WebSocket, session: Session, state: Arc<ServerSta
     {
         let c = state.clients.read().await;
         if c.len() >= state.config.max_connections {
-            tracing::warn!("Connection limit reached, rejecting {}", user_id);
+            tracing::warn!("Connection limit reached, rejecting a client");
             let _ = ws_sink.send(Message::Close(None)).await;
             return;
         }

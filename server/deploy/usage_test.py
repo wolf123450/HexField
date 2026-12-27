@@ -60,6 +60,22 @@ class UsageTest(unittest.TestCase):
         self.run_check(count=4500)
         self.assertEqual(len(self.alerts), 1)
 
+    def test_zero_percent_alerts_in_every_run_and_keeps_real_alerts(self):
+        self.run_check(env={"ALERT_PERCENT": "0"})
+        self.run_check(env={"ALERT_PERCENT": "0"})
+        self.assertEqual(len(self.alerts), 4)
+        self.run_check(count=4500)
+        self.assertEqual(len(self.alerts), 5)
+
+    def test_damaged_state_is_reported_and_replaced(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp, "usage.json")
+            self.assertEqual(usage.load(path), ({}, None))
+            path.write_text("{broken")
+            state, problem = usage.load(path)
+            self.assertEqual(state, {})
+            self.assertIn("damaged", problem)
+
     def test_connections_counts_established_on_the_server_port(self):
         with tempfile.TemporaryDirectory() as tmp:
             table = pathlib.Path(tmp, "tcp")
