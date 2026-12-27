@@ -29,7 +29,7 @@
         v-model="rendezvousUrl"
         type="text"
         class="form-input"
-        placeholder="wss://your-server.example.com"
+        placeholder="https://your-server.example.com"
         @change="saveRendezvousUrl"
       />
       <p class="form-hint">Optional. App works without a rendezvous server via QR code and LAN discovery.</p>

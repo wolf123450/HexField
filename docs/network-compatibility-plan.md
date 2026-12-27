@@ -664,6 +664,13 @@ signaling all ride on the data channel, and it stalls at 2–3% loss today.
 
 ### 8. Real-world validation
 
+**Status:** the deployment files are ready in
+[`server/deploy/`](../server/deploy/README.md) (GCP VM, Caddy, Cloudflare TURN,
+hourly usage check with alerts at 80%). They were tested in a local Debian 12
+container with systemd: install, second install, login, signal relay over
+`wss://`, rate limit and alerts. Not done: the deployment itself, the Cloudflare
+usage query against a real account, and the manual matrix.
+
 - Deploy the default infrastructure (below): `hexfield-server` on a GCP e2-micro
   behind Caddy (TLS), with Cloudflare TURN. Requires 1.0.
 - Add monitoring: server egress per day, Cloudflare TURN GB per month, and
@@ -685,13 +692,14 @@ signaling all ride on the data channel, and it stalls at 2–3% loss today.
   tries to connect to whom, and when. It never sees message contents, and it
   no longer sees presence or typing (1.0).
 
-*Prices and allowances below are from our planning notes (2026) and must be
-re-checked before deployment.*
+*Checked on 2026-12-27; sources in
+[`server/deploy/README.md`](../server/deploy/README.md#costs).*
 
 | Service | Free allowance | Beyond free |
 |---|---|---|
-| GCP e2-micro | 1 instance, ~1 GB/month internet egress (NA) | ~$0.12/GB egress |
-| Cloudflare TURN | ~1 TB/month | ~$0.05/GB |
+| GCP e2-micro | 1 instance; 200 GiB/month egress on the Standard network tier (1 GiB on Premium) | $0.085/GiB egress |
+| GCP IPv4 address | Possibly none: Google's pages are unclear | ~$3.60/month |
+| Cloudflare TURN | 1,000 GB/month | $0.05/GB |
 
 ### Capacity estimate (after 1.0 and 3c)
 
@@ -701,8 +709,9 @@ Rough figures, easily off by a factor of three either way.
 - **Per active user per month:** a ping/pong keepalive every 60 s (~0.2 MB/day
   while online) plus ~5 KB per connection setup. That comes to **~5–15 MB/month**,
   depending on hours online.
-- **Free egress:** covers roughly **100–200 active users**.
-- **Beyond that:** about **$1–2 per month per 1,000 users**, because signaling is
+- **Free egress:** 200 GiB covers roughly **13,000–40,000 active users**, more
+  than the hardware does.
+- **Beyond that:** about **$1 per month per 1,000 users**, because signaling is
   tiny. Server traffic now grows with the number of connections, not with the
   square of users.
 - **Hardware ceiling:** e2-micro (1 GB RAM) holds roughly **5,000–10,000
@@ -720,8 +729,7 @@ Rough figures, easily off by a factor of three either way.
   allowance. Beyond it, about $0.03–0.05 per relayed user per month.
 
 **Overall:**
-- Effectively free up to a few hundred users.
-- Then about **$1–2/month per 1,000 users** until the e2-micro's
+- Free, except perhaps ~$3.60/month for the IPv4 address, until the e2-micro's
   connection ceiling (~5–10k concurrent online).
 - TURN stays free until roughly 5–15k monthly active users.
 

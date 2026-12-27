@@ -1,0 +1,15 @@
+[Unit]
+Description=HexField usage check
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/lib/hexfield/usage.py
+EnvironmentFile=/etc/hexfield/usage.env
+DynamicUser=yes
+StateDirectory=hexfield-usage
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+TimeoutStartSec=120

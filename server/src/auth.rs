@@ -91,7 +91,7 @@ pub async fn verify(
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         if let Some(key) = existing_key {
             if key != req.public_sign_key {
-                tracing::warn!("auth: key mismatch for existing user {}", req.user_id);
+                tracing::warn!("auth: key mismatch for an existing user");
                 return Err(StatusCode::UNAUTHORIZED);
             }
         }

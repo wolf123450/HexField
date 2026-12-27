@@ -372,6 +372,10 @@
   - [x] 7 — IPv6 endpoints in invites, all invite addresses dialed at once, double-NAT and IPv6 lab rows
   - [ ] 7 follow-up — open the router firewall for IPv6 (PCP or UPnP `AddPinhole`); optional IPv6-only / NAT64 lab row
   - [ ] 8 — Deploy default infra (GCP e2-micro + Caddy + Cloudflare TURN, needs 1.0) with usage alerts at 80% of free tiers; real-world validation across home / hotspot / guest Wi-Fi
+    - [x] Deployment files, setup guide and usage alerts (`server/deploy/`); server rate limit fixed (it refilled one request every `rps` seconds, and shared one limit behind a proxy)
+    - [ ] Deploy (accounts, domain and secrets: by the user), then check the Cloudflare usage query against the real account
+    - [ ] Set the default server in the app and add the privacy note (plan, "Default infrastructure") to Settings > Privacy
+    - [ ] Real-network matrix, with a voice and screen share call between two apps
 - [x] **Tests**
   - [x] `detectNATType()` returns expected type for full-cone, port-restricted, and symmetric setups (mock STUN)
   - [x] `buildICEConfig` includes relay candidates when NAT type is symmetric
