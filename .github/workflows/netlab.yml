@@ -87,6 +87,7 @@ jobs:
             PROBE="$GITHUB_WORKSPACE/src-tauri/target/debug/hexfield-netprobe" \
             SERVER="$GITHUB_WORKSPACE/server/target/debug/hexfield-server" \
             OUT="$RUNNER_TEMP/netlab" \
+            PROBE_ARGS="--verbose" \
             bash scripts/netlab/netlab.sh matrix
 
       - name: Upload lab logs
