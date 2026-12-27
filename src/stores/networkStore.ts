@@ -292,6 +292,15 @@ export const useNetworkStore = defineStore('network', () => {
         handleVoicePeerDisconnect(userId)
         peerReconnector.schedule(userId, 'disconnected')
       },
+      (userId, connectionType) => {
+        if (!connectedPeers.value.includes(userId)) return
+        peerConnectionTypes.value = { ...peerConnectionTypes.value, [userId]: connectionType }
+        logger.info('network', 'connection type changed:', userId, connectionType)
+        // The relay policy took our tracks off the relayed connection.
+        if (connectionType !== 'relay') {
+          ensureTracksForPeer(userId).catch(e => logger.warn('network', 'ensureTracksForPeer error:', e))
+        }
+      },
     )
 
     // Listen for mDNS-discovered peers (auto-connect on same LAN).
@@ -1464,7 +1473,7 @@ export const useNetworkStore = defineStore('network', () => {
     })
   }
 
-  /** Ensure our existing audio/video tracks are added to a newly connected peer. */
+  /** Ensure our existing audio/video tracks are added to a peer that connected or left the relay. */
   async function ensureTracksForPeer(peerId: string) {
     const { useVoiceStore } = await import('./voiceStore')
     const voiceStore = useVoiceStore()

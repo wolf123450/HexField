@@ -25,6 +25,7 @@ export class WebRTCService {
   private _onDataMessage: DataChannelMessageHandler | null = null
   private _onPeerConnected: ((userId: string, connectionType: ConnectionType | null) => void) | null = null
   private _onPeerDisconnected: ((userId: string) => void) | null = null
+  private _onConnectionTypeChanged: ((userId: string, connectionType: ConnectionType) => void) | null = null
   private _unlisteners: UnlistenFn[] = []
   /** Cache of connected peer IDs, kept in sync via events. */
   private _connected = new Set<string>()
@@ -43,10 +44,12 @@ export class WebRTCService {
     onDataMessage: DataChannelMessageHandler,
     onPeerConnected?: (userId: string, connectionType: ConnectionType | null) => void,
     onPeerDisconnected?: (userId: string) => void,
+    onConnectionTypeChanged?: (userId: string, connectionType: ConnectionType) => void,
   ): void {
     this._onDataMessage = onDataMessage
     this._onPeerConnected = onPeerConnected ?? null
     this._onPeerDisconnected = onPeerDisconnected ?? null
+    this._onConnectionTypeChanged = onConnectionTypeChanged ?? null
     this._doInit(localUserId).catch(e => logger.warn('webrtc', 'init error:', e))
   }
 
@@ -63,6 +66,13 @@ export class WebRTCService {
       await listen<WebRtcConnEvent>('webrtc_connected', ({ payload }) => {
         this._connected.add(payload.userId)
         this._onPeerConnected?.(payload.userId, payload.connectionType ?? null)
+      }),
+    )
+
+    // webrtc_connection_type — an open connection moved to another path
+    this._unlisteners.push(
+      await listen<{ userId: string; connectionType: ConnectionType }>('webrtc_connection_type', ({ payload }) => {
+        this._onConnectionTypeChanged?.(payload.userId, payload.connectionType)
       }),
     )
 

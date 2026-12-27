@@ -304,9 +304,11 @@ cmd_case() { # see usage
   if [[ $event == voice:* ]]; then
     local max_loss max_jitter max_rtt max_silence max_freeze
     IFS=: read -r _ max_loss max_jitter max_rtt max_silence max_freeze <<<"$event"
-    # A second STUN query (the app has several servers too): webrtc-ice sends each
-    # one once, and these rows judge voice, not whether that packet survived.
-    ice_args+=(--ice "stun:198.51.100.1:3478")
+    # Extra STUN queries (the app has several servers too): webrtc-ice sends each
+    # one once, and these rows judge voice, not whether that packet survived. A
+    # peer that loses all of them fails at stage `ice`, about 1 run in 1000 at 1%
+    # loss with two queries.
+    ice_args+=(--ice "stun:198.51.100.1:3478" --ice "stun:198.51.100.1:3478")
     voice_args=(--media-secs "${VOICE_SECS:-30}" --max-loss-pct "$max_loss" --max-jitter-ms "$max_jitter" --max-media-rtt-ms "$max_rtt" --max-silence-ms "$max_silence")
     [[ -n $max_freeze ]] && voice_args+=(--max-freeze-ms "$max_freeze")
     event=-

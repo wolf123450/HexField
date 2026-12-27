@@ -299,7 +299,10 @@ connection uses one hardcoded STUN server.
   (`ConnectionType`, `media_allowed`). Attachment gating is in
   `networkStore` (`isRelayed`).
   - Expose each peer's connection type to the frontend: `connectionType: 'lan' | 'direct' | 'relay'`,
-    from `selected_candidate_types()`, emitted on connect and after ICE restarts.
+    from `selected_candidate_types()`, emitted on connect
+    (`webrtc_connected`) and when the path of an open connection changes, for
+    example after an ICE restart (`webrtc_connection_type`). Media stops when the
+    path becomes a relay, and the tracks are added again when it is direct again.
   - Gate voice, video and screen share per peer: no media tracks are added for
     relayed peers, and the UI shows the reason.
   - Image previews: when sending an image, always produce a preview (≤≈150 KB)
