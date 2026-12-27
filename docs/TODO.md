@@ -363,6 +363,7 @@
     - [x] Bump `webrtc` 0.17.1 → 0.17.5 (DTLS final-flight fix #921, TURN over TCP/TLS #976, SCTP limits and panic fixes against hostile peers); webrtc-sctp 0.17.5 re-vendored with both fixes re-applied
     - [x] Spurious SCTP T3-rtx timeouts: webrtc-sctp `AckTimer` could not be restarted after it fired, so every second single message got no delayed SACK and the sender's T3-rtx fired. Patched (plus stale-timeout guard in both timers): delay 100ms, 30 pings: 14/13 T3 timeouts and 2 RTT samples → 0/0 and 28–29, 5 runs each
   - [ ] 6b — Media under impairment (synthetic Opus track, RTCP loss/jitter thresholds)
+    - [x] A renegotiation skipped because the PC was not `Stable` was never retried (a screen share started while voice was still negotiating never reached that peer), and simultaneous offers left both sides waiting (webrtc-rs has no working rollback). The manager now remembers the owed offer and sends one when the negotiation ends; the lower user ID yields on glare
   - [ ] 7 — IPv6 endpoints in invites, double-NAT lab row, UPnP IPv6/PCP evaluation
   - [ ] 8 — Deploy default infra (GCP e2-micro + Caddy + Cloudflare TURN, needs 1.0) with usage alerts at 80% of free tiers; real-world validation across home / hotspot / guest Wi-Fi
 - [x] **Tests**

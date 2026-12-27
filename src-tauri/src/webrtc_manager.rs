@@ -19,7 +19,7 @@
 //! the queue is drained and the candidates are applied to the actual PeerConnection.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use crate::event_sink::SharedSink;
 use tokio::sync::Mutex;
@@ -38,7 +38,6 @@ use webrtc::peer_connection::offer_answer_options::RTCOfferOptions;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::peer_connection::policy::bundle_policy::RTCBundlePolicy;
 use webrtc::peer_connection::policy::ice_transport_policy::RTCIceTransportPolicy;
-use webrtc::peer_connection::sdp::sdp_type::RTCSdpType;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::peer_connection::signaling_state::RTCSignalingState;
 use webrtc::peer_connection::RTCPeerConnection;
@@ -202,6 +201,50 @@ struct PendingOffer {
 
 // ── Per-peer state ──────────────────────────────────────────────────────────
 
+/// Offer/answer bookkeeping of one connection. The lock around it is held for
+/// each whole negotiation step (make an offer, answer one, apply an answer), so
+/// the steps never interleave. Lock order: `peers` before this, never after.
+///
+/// Glare (both sides offer at the same time): the lower user ID yields. webrtc-rs
+/// 0.17.5 has no working rollback (`have-local-offer` rejects it), so the
+/// yielding side sends its offer *without* applying it as the local description,
+/// and does that when the answer arrives. Until then its PC stays `Stable`, and
+/// it can drop the offer, answer the other one and offer again.
+#[derive(Default)]
+struct Negotiation {
+    /// Local tracks changed and no offer announced it yet. Any number of
+    /// changes is covered by the next offer.
+    owed: bool,
+    /// Yielding side: the offer that was sent but not applied locally yet.
+    held_offer: Option<RTCSessionDescription>,
+    /// Other side: an offer that arrived while ours waits for its answer. It is
+    /// either the losing side of glare, or was made after the answer that is
+    /// still on its way (the frontend delivers signals concurrently). The
+    /// version tells which, once the answer is applied.
+    parked_offer: Option<String>,
+    /// Version stamped on the last description sent (see `stamp_sdp_version`).
+    local_version: u64,
+    /// Version of the last remote description applied; older ones are stale.
+    remote_version: u64,
+}
+
+impl Negotiation {
+    /// Stamp an SDP about to be sent with the next version.
+    fn stamp(&mut self, sdp: &str) -> String {
+        self.local_version += 1;
+        stamp_sdp_version(sdp, self.local_version)
+    }
+
+    /// True when a newer description from the remote was applied already.
+    fn is_stale(&self, sdp: &str) -> bool {
+        sdp_version(sdp).is_some_and(|v| v <= self.remote_version)
+    }
+
+    fn applied_remote(&mut self, sdp: &str) {
+        self.remote_version = sdp_version(sdp).unwrap_or(self.remote_version);
+    }
+}
+
 type DcSlot = Arc<Mutex<Option<Arc<RTCDataChannel>>>>;
 
 /// Shared per-connection state that the PC and data-channel callbacks need.
@@ -225,16 +268,21 @@ struct ConnState {
     ice_hold: Arc<std::sync::Mutex<Option<Vec<IceEvent>>>>,
     /// An ICE restart loop is running for this connection.
     restarting: Arc<AtomicBool>,
+    /// This side yields when both sides offer at the same time.
+    yields: bool,
+    negotiation: Arc<Mutex<Negotiation>>,
 }
 
 impl ConnState {
-    fn new() -> Self {
+    fn new(yields: bool) -> Self {
         ConnState {
             dc: Arc::new(Mutex::new(None)),
             remote_desc_ready: Arc::new(AtomicBool::new(false)),
             being_replaced: Arc::new(AtomicBool::new(false)),
             ice_hold: Arc::new(std::sync::Mutex::new(None)),
             restarting: Arc::new(AtomicBool::new(false)),
+            yields,
+            negotiation: Arc::new(Mutex::new(Negotiation::default())),
         }
     }
 
@@ -417,6 +465,31 @@ fn sdp_fingerprint(sdp: &str) -> Option<&str> {
         .map(str::trim)
 }
 
+/// The version in an SDP's origin line (`o=- <id> <version> IN IP4 …`).
+fn sdp_version(sdp: &str) -> Option<u64> {
+    sdp.lines()
+        .find_map(|line| line.strip_prefix("o="))?
+        .split_whitespace()
+        .nth(2)?
+        .parse()
+        .ok()
+}
+
+/// Replace the version in an SDP's origin line. webrtc-rs 0.17.5 fills it with
+/// the clock's nanosecond part, so its values do not increase; ours do, which
+/// lets the receiver recognise a description that arrives late.
+fn stamp_sdp_version(sdp: &str, version: u64) -> String {
+    let stamped = sdp.split_inclusive('\n').map(|line| {
+        let Some(origin) = line.strip_prefix("o=") else { return line.to_string() };
+        let mut fields: Vec<String> = origin.split_whitespace().map(str::to_string).collect();
+        if fields.len() > 2 {
+            fields[2] = version.to_string();
+        }
+        format!("o={}\r\n", fields.join(" "))
+    });
+    stamped.collect()
+}
+
 /// True when `offer_sdp` comes from a different PeerConnection than the one
 /// that produced `current_remote_sdp`. Every new PC generates a new DTLS
 /// certificate, while a renegotiation or ICE restart on the same PC keeps it,
@@ -498,6 +571,15 @@ impl WebRTCManager {
         let relay_only = relay_only || self.relay_only.load(Ordering::Relaxed);
         let mut setting_engine = SettingEngine::default();
         setting_engine.set_turn_tls_config(turn_tls_config());
+        // Each side names its media sections with its own prefix. By default both
+        // count up from the same number, so after glare the yielding side's
+        // section 1 (audio, say) would be taken for the other side's section 1
+        // (video, say).
+        let mid_prefix = uuid::Uuid::new_v4().simple().to_string()[..6].to_string();
+        let next_mid = AtomicUsize::new(0);
+        setting_engine.set_mid_generator(move |_| {
+            format!("m{mid_prefix}-{}", next_mid.fetch_add(1, Ordering::Relaxed))
+        });
         if relay_only {
             setting_engine.set_ice_timeouts(
                 Some(RELAY_ICE_DISCONNECTED),
@@ -529,36 +611,66 @@ impl WebRTCManager {
             .map_err(|e| e.to_string())
     }
 
-    // ── Internal: create and emit an SDP offer if the PC is in Stable state ─
+    /// State for a new connection to `peer_id`. The lower user ID yields on glare.
+    fn new_conn(&self, peer_id: &str) -> ConnState {
+        ConnState::new(self.local_user_id.lock().unwrap().as_str() < peer_id)
+    }
 
-    /// Returns `true` if renegotiation was triggered, `false` if skipped
-    /// (because the PC was not in Stable signaling state).
-    async fn try_renegotiate(
-        &self,
-        pc: &Arc<RTCPeerConnection>,
+    // ── Internal: SDP renegotiation ─────────────────────────────────────────
+
+    /// Announce changed local tracks to a peer: now when possible, otherwise as
+    /// soon as the negotiation in progress ends.
+    async fn renegotiate(entry: &PeerEntry, peer_id: &str, app: &SharedSink) -> Result<(), String> {
+        let mut neg = entry.conn.negotiation.lock().await;
+        neg.owed = true;
+        Self::offer_if_owed(&entry.pc, peer_id, &entry.conn, &mut neg, app).await
+    }
+
+    /// Send the owed offer, unless the PC can't make one yet. Called again after
+    /// every completed offer/answer exchange and when the PC gets connected.
+    async fn offer_if_owed(
+        pc: &RTCPeerConnection,
         peer_id: &str,
+        conn: &ConnState,
+        neg: &mut Negotiation,
         app: &SharedSink,
-    ) -> Result<bool, String> {
-        if pc.signaling_state() != RTCSignalingState::Stable {
-            return Ok(false);
+    ) -> Result<(), String> {
+        if !neg.owed {
+            return Ok(());
         }
-        let offer = pc
-            .create_offer(None)
-            .await
-            .map_err(|e| format!("create_offer renegotiate {peer_id}: {e}"))?;
-        pc.set_local_description(offer.clone())
-            .await
-            .map_err(|e| format!("set_local_desc renegotiate {peer_id}: {e}"))?;
-
-        let _ = app.emit(
-            "webrtc_offer",
-            OfferEvent {
-                to: peer_id.to_string(),
-                sdp: offer.sdp,
-                relay_only: false,
-            },
+        // Before the first connection the remote may not have applied our answer
+        // yet, and would take this offer for one from a new session.
+        let connecting = matches!(
+            pc.connection_state(),
+            RTCPeerConnectionState::New | RTCPeerConnectionState::Connecting
         );
-        Ok(true)
+        if connecting || neg.held_offer.is_some() || pc.signaling_state() != RTCSignalingState::Stable {
+            log::debug!("[webrtc] renegotiation with {peer_id} waits for the current negotiation");
+            return Ok(());
+        }
+        let sdp = Self::make_offer(pc, conn, neg, None)
+            .await
+            .map_err(|e| format!("renegotiate {peer_id}: {e}"))?;
+        app.emit("webrtc_offer", OfferEvent { to: peer_id.to_string(), sdp, relay_only: false })
+    }
+
+    /// Create an offer on an established PC and return the SDP to send. The
+    /// yielding side holds the offer back from its own PC (see `Negotiation`).
+    async fn make_offer(
+        pc: &RTCPeerConnection,
+        conn: &ConnState,
+        neg: &mut Negotiation,
+        options: Option<RTCOfferOptions>,
+    ) -> Result<String, String> {
+        let offer = pc.create_offer(options).await.map_err(|e| e.to_string())?;
+        let sdp = neg.stamp(&offer.sdp);
+        if conn.yields {
+            neg.held_offer = Some(offer);
+        } else {
+            pc.set_local_description(offer).await.map_err(|e| e.to_string())?;
+        }
+        neg.owed = false;
+        Ok(sdp)
     }
 
     // ── Internal: wire ICE, state, and on_data_channel callbacks ───────────
@@ -628,6 +740,17 @@ impl WebRTCManager {
                     }
                     RTCPeerConnectionState::Disconnected if offerer => {
                         Self::spawn_ice_restart(pc2, pid2, conn2, app2);
+                    }
+                    RTCPeerConnectionState::Connected => {
+                        // Tracks added while connecting. Spawned: this callback
+                        // must not wait for a negotiation step in progress.
+                        tokio::spawn(async move {
+                            let Some(pc) = pc2.upgrade() else { return };
+                            let mut neg = conn2.negotiation.lock().await;
+                            if let Err(e) = Self::offer_if_owed(&pc, &pid2, &conn2, &mut neg, &app2).await {
+                                log::warn!("[webrtc] {e}");
+                            }
+                        });
                     }
                     _ => {}
                 }
@@ -1043,6 +1166,7 @@ impl WebRTCManager {
         conn: &ConnState,
         app: &SharedSink,
     ) -> Result<(), String> {
+        let mut neg = conn.negotiation.lock().await;
         let sig_state = pc.signaling_state();
         if !matches!(sig_state, RTCSignalingState::Stable | RTCSignalingState::HaveLocalOffer) {
             return Err(format!("signaling state {sig_state:?}"));
@@ -1052,10 +1176,9 @@ impl WebRTCManager {
         }
         let result = async {
             let options = RTCOfferOptions { ice_restart: true, ..Default::default() };
-            let offer = pc.create_offer(Some(options)).await.map_err(|e| e.to_string())?;
-            pc.set_local_description(offer.clone()).await.map_err(|e| e.to_string())?;
+            let sdp = Self::make_offer(pc, conn, &mut neg, Some(options)).await?;
             conn.remote_desc_ready.store(false, Ordering::Release);
-            app.emit("webrtc_offer", OfferEvent { to: peer_id.to_string(), sdp: offer.sdp, relay_only: false })
+            app.emit("webrtc_offer", OfferEvent { to: peer_id.to_string(), sdp, relay_only: false })
         }
         .await;
         let held = conn.ice_hold.lock().ok().and_then(|mut hold| hold.take()).unwrap_or_default();
@@ -1106,7 +1229,7 @@ impl WebRTCManager {
     ) -> Result<(), String> {
         log::debug!("[webrtc] create_offer → {peer_id} (relay_only={relay_only})");
         let pc = self.build_pc(relay_only).await?;
-        let conn = ConnState::new();
+        let conn = self.new_conn(peer_id);
         self.retire_existing_entry(peer_id).await;
 
         Self::wire_callbacks(pc.clone(), peer_id.to_string(), conn.clone(), true, media_manager.clone(), app.clone(), Arc::downgrade(self));
@@ -1127,6 +1250,8 @@ impl WebRTCManager {
             self.schedule_relay_retry(peer_id, conn.dc.clone(), media_manager, app);
         }
 
+        let sdp = conn.negotiation.lock().await.stamp(&offer.sdp);
+
         // remote_desc_ready stays false until handle_answer sets the remote description.
         self.peers.lock().await.insert(peer_id.to_string(), PeerEntry::new(pc, &conn));
 
@@ -1134,7 +1259,7 @@ impl WebRTCManager {
             "webrtc_offer",
             OfferEvent {
                 to: peer_id.to_string(),
-                sdp: offer.sdp,
+                sdp,
                 relay_only,
             },
         )
@@ -1196,15 +1321,13 @@ impl WebRTCManager {
         let existing = {
             let peers = self.peers.lock().await;
             peers.get(from).map(|entry| {
-                (
-                    entry.pc.clone(),
-                    entry.conn.remote_desc_ready.clone(),
-                    entry.pc.connection_state(),
-                )
+                (entry.pc.clone(), entry.conn.clone())
             })
         };
 
-        if let Some((pc, remote_desc_ready, state)) = existing {
+        if let Some((pc, conn)) = existing {
+            let mut neg = conn.negotiation.lock().await;
+            let state = pc.connection_state();
             let current_remote_sdp = pc.remote_description().await.map(|d| d.sdp);
             let new_session = is_new_remote_session(current_remote_sdp.as_deref(), &sdp);
             if new_session && state == RTCPeerConnectionState::Connected {
@@ -1212,7 +1335,7 @@ impl WebRTCManager {
             }
             if !new_session && state != RTCPeerConnectionState::Closed {
                 log::debug!("[webrtc] renegotiation offer from {from} ({state:?}) — reusing existing PC");
-                return self.apply_renegotiation_offer(&pc, &remote_desc_ready, from, sdp, app).await;
+                return self.apply_renegotiation_offer(&pc, &conn, &mut neg, from, sdp, app).await;
             }
             // New remote session, or our PC is closed — replace the old PC below.
             log::debug!("[webrtc] replacing PC ({state:?}, new session: {new_session}) for {from}");
@@ -1220,97 +1343,90 @@ impl WebRTCManager {
 
         // Initial offer (or replacing a dead PC) — create a new PeerConnection
         let pc = self.build_pc(relay_only).await?;
-        let conn = ConnState::new();
+        let conn = self.new_conn(from);
         self.retire_existing_entry(from).await;
 
         Self::wire_callbacks(pc.clone(), from.to_string(), conn.clone(), false, media_manager.clone(), app.clone(), Arc::downgrade(self));
+
+        // Taken before anyone else can see the entry: until the offer is applied
+        // the PC looks `Stable`, and an offer of our own would break it.
+        let mut neg = conn.negotiation.lock().await;
 
         // Insert the peer entry early so add_ice_candidate buffers rather than
         // errors with "no peer entry".  remote_desc_ready stays false until
         // set_remote_description completes, so candidates go to ice_queue.
         self.peers.lock().await.insert(from.to_string(), PeerEntry::new(pc.clone(), &conn));
 
-        let offer = RTCSessionDescription::offer(sdp).map_err(|e| e.to_string())?;
-        pc.set_remote_description(offer)
-            .await
-            .map_err(|e| e.to_string())?;
-
-        // Remote description is set — flip the flag and drain any buffered candidates.
-        conn.remote_desc_ready.store(true, Ordering::Release);
-        self.drain_ice_queue(from, &pc).await;
-
-        let answer = pc.create_answer(None).await.map_err(|e| e.to_string())?;
-        pc.set_local_description(answer.clone())
-            .await
-            .map_err(|e| e.to_string())?;
-
-        app.emit(
-            "webrtc_answer",
-            AnswerEvent {
-                to: from.to_string(),
-                sdp: answer.sdp,
-            },
-        )
-        .map_err(|e| e.to_string())
+        self.answer_offer(&pc, &conn, &mut neg, from, sdp, app).await
     }
 
-    /// Apply a renegotiation offer (tracks, ICE restart) to the existing PC and answer it.
+    /// Apply a renegotiation offer (tracks, ICE restart) to the existing PC and
+    /// answer it, or settle glare when our own offer is still unanswered.
     async fn apply_renegotiation_offer(
         &self,
         pc: &Arc<RTCPeerConnection>,
-        remote_desc_ready: &AtomicBool,
+        conn: &ConnState,
+        neg: &mut Negotiation,
         from: &str,
         sdp: String,
         app: &SharedSink,
     ) -> Result<(), String> {
-        // Handle "glare" — both sides sent offers simultaneously.
-        // Use polite-peer pattern: lower user ID yields (rolls back).
-        let sig_state = pc.signaling_state();
-        if sig_state == RTCSignalingState::HaveLocalOffer {
-            let local_id = self.local_user_id.lock().unwrap().clone();
-            if local_id < from.to_string() {
-                // We're the polite peer — roll back our offer and accept theirs
-                log::info!("[webrtc] glare with {from}: we are polite, rolling back");
-                let mut rollback: RTCSessionDescription = Default::default();
-                rollback.sdp_type = RTCSdpType::Rollback;
-                pc.set_local_description(rollback)
-                    .await
-                    .map_err(|e| format!("rollback local desc for {from}: {e}"))?;
-            } else {
-                // We're the impolite peer — ignore their offer
-                log::info!("[webrtc] glare with {from}: we are impolite, ignoring offer");
-                return Ok(());
-            }
-        } else if sig_state != RTCSignalingState::Stable {
-            // PC is in some other non-stable state (e.g. HaveRemoteOffer from
-            // a previous offer still being processed). Skip this offer.
-            log::warn!("[webrtc] renegotiation from {from} skipped — signaling state {sig_state:?}");
+        if neg.is_stale(&sdp) {
+            log::info!("[webrtc] ignoring an outdated offer from {from}");
             return Ok(());
         }
+        let sig_state = pc.signaling_state();
+        if neg.held_offer.take().is_some() {
+            log::info!("[webrtc] glare with {from}: we yield, and offer again after this one");
+            neg.owed = true;
+        } else if sig_state == RTCSignalingState::HaveLocalOffer {
+            log::info!("[webrtc] offer from {from} while ours is unanswered: waiting for the answer");
+            neg.parked_offer = Some(sdp);
+            return Ok(());
+        } else if sig_state != RTCSignalingState::Stable {
+            return Err(format!("offer from {from} in signaling state {sig_state:?}"));
+        }
 
+        self.answer_offer(pc, conn, neg, from, sdp, app).await?;
+        // The answer is out, so a failure here is not a failure of this offer.
+        if let Err(e) = Self::offer_if_owed(pc, from, conn, neg, app).await {
+            log::warn!("[webrtc] {e}");
+        }
+        Ok(())
+    }
+
+    /// Apply a remote offer to a `Stable` PC and emit the answer.
+    async fn answer_offer(
+        &self,
+        pc: &Arc<RTCPeerConnection>,
+        conn: &ConnState,
+        neg: &mut Negotiation,
+        from: &str,
+        sdp: String,
+        app: &SharedSink,
+    ) -> Result<(), String> {
         // An ICE restart offer brings new remote credentials, and candidates
         // for them can race this call (the frontend invokes concurrently):
         // queue them until the new description is in place.
-        remote_desc_ready.store(false, Ordering::Release);
-        let offer = RTCSessionDescription::offer(sdp).map_err(|e| e.to_string())?;
-        let applied = pc.set_remote_description(offer).await.map_err(|e| e.to_string());
-        remote_desc_ready.store(true, Ordering::Release);
-        self.drain_ice_queue(from, pc).await;
+        let ready_before = conn.remote_desc_ready.swap(false, Ordering::AcqRel);
+        let offer = RTCSessionDescription::offer(sdp.clone()).map_err(|e| e.to_string());
+        let applied = match offer {
+            Ok(offer) => pc.set_remote_description(offer).await.map_err(|e| e.to_string()),
+            Err(e) => Err(e),
+        };
+        // A failed first offer leaves no remote description to add candidates to.
+        if applied.is_ok() || ready_before {
+            conn.remote_desc_ready.store(true, Ordering::Release);
+            self.drain_ice_queue(from, pc).await;
+        }
         applied?;
+        neg.applied_remote(&sdp);
 
         let answer = pc.create_answer(None).await.map_err(|e| e.to_string())?;
-        pc.set_local_description(answer.clone())
-            .await
-            .map_err(|e| e.to_string())?;
+        let sdp = neg.stamp(&answer.sdp);
+        pc.set_local_description(answer).await.map_err(|e| e.to_string())?;
 
-        app.emit(
-            "webrtc_answer",
-            AnswerEvent {
-                to: from.to_string(),
-                sdp: answer.sdp,
-            },
-        )
-        .map_err(|e| e.to_string())
+        app.emit("webrtc_answer", AnswerEvent { to: from.to_string(), sdp })
     }
 
     /// Caller side: receive answer from callee.
@@ -1327,26 +1443,53 @@ impl WebRTCManager {
         media_manager: &Arc<MediaManager>,
         app: &SharedSink,
     ) -> Result<(), String> {
-        let (pc, remote_desc_ready) = {
+        let (pc, conn) = {
             let peers = self.peers.lock().await;
             let entry = peers
                 .get(from)
                 .ok_or_else(|| format!("no peer entry for {from}"))?;
-            (entry.pc.clone(), entry.conn.remote_desc_ready.clone())
+            (entry.pc.clone(), entry.conn.clone())
         };
+        let mut neg = conn.negotiation.lock().await;
         let current_remote_sdp = pc.remote_description().await.map(|d| d.sdp);
         if current_remote_sdp.is_some() && is_new_remote_session(current_remote_sdp.as_deref(), &sdp) {
             log::info!("[webrtc] answer from {from} comes from a new remote PC — re-offering on a fresh PC");
+            drop(neg); // start_offer locks `peers`
             return Box::pin(self.start_offer(from, media_manager, app, false)).await;
         }
-        let answer = RTCSessionDescription::answer(sdp).map_err(|e| e.to_string())?;
+        if neg.is_stale(&sdp) {
+            log::info!("[webrtc] ignoring an outdated answer from {from}");
+            return Ok(());
+        }
+        if let Some(offer) = neg.held_offer.take() {
+            // Announce the tracks again if this fails; cleared once it worked.
+            let owed = std::mem::replace(&mut neg.owed, true);
+            pc.set_local_description(offer).await.map_err(|e| e.to_string())?;
+            neg.owed = owed;
+        }
+        let answer = RTCSessionDescription::answer(sdp.clone()).map_err(|e| e.to_string())?;
         pc.set_remote_description(answer)
             .await
             .map_err(|e| e.to_string())?;
+        neg.applied_remote(&sdp);
 
         // Remote description is set — flip the flag and drain any buffered candidates.
-        remote_desc_ready.store(true, Ordering::Release);
+        conn.remote_desc_ready.store(true, Ordering::Release);
         self.drain_ice_queue(from, &pc).await;
+
+        // The answer is applied, so a failure from here on is not its failure.
+        let next = match neg.parked_offer.take() {
+            // Dropped there as outdated if its sender yielded to our offer.
+            Some(parked) => self.apply_renegotiation_offer(&pc, &conn, &mut neg, from, parked, app).await,
+            None => Ok(()),
+        };
+        let next = match next {
+            Ok(()) => Self::offer_if_owed(&pc, from, &conn, &mut neg, app).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = next {
+            log::warn!("[webrtc] {e}");
+        }
         Ok(())
     }
 
@@ -1403,7 +1546,7 @@ impl WebRTCManager {
     ) -> Result<String, String> {
         log::debug!("[webrtc] accept_offer_code from {from}");
         let pc = self.build_pc(false).await?;
-        let conn = ConnState::new();
+        let conn = self.new_conn(from);
         self.retire_existing_entry(from).await;
 
         Self::wire_callbacks(pc.clone(), from.to_string(), conn.clone(), false, media_manager.clone(), app.clone(), Arc::downgrade(self));
@@ -1450,7 +1593,7 @@ impl WebRTCManager {
             .remove(session_id)
             .ok_or_else(|| "no pending offer for this session (expired or already used)".to_string())?;
 
-        let conn = ConnState::new();
+        let conn = self.new_conn(remote_user_id);
         conn.remote_desc_ready.store(true, Ordering::Release);
         self.retire_existing_entry(remote_user_id).await;
 
@@ -1627,12 +1770,7 @@ impl WebRTCManager {
             // Store a clone in the entry
             *entry.audio_track.lock().await = Some(track.clone());
 
-            // Trigger renegotiation — create a new offer and emit it.
-            // Skip if PC is not in Stable signaling state (avoids race with
-            // a concurrent renegotiation from the remote side).
-            if !self.try_renegotiate(&entry.pc, peer_id, app).await? {
-                log::warn!("[webrtc] add_audio: skipped renegotiation for {peer_id} — not stable");
-            }
+            Self::renegotiate(entry, peer_id, app).await?;
         }
 
         // Store track at manager level for late-joining peers
@@ -1665,10 +1803,7 @@ impl WebRTCManager {
                 }
             }
 
-            // Trigger renegotiation (skip if not in stable state)
-            if !self.try_renegotiate(&entry.pc, peer_id, app).await? {
-                log::warn!("[webrtc] remove_audio: skipped renegotiation for {peer_id} — not stable");
-            }
+            Self::renegotiate(entry, peer_id, app).await?;
         }
 
         Ok(())
@@ -1730,9 +1865,7 @@ impl WebRTCManager {
         }
 
         if needs_reneg {
-            if !self.try_renegotiate(&entry.pc, peer_id, app).await? {
-                log::warn!("[webrtc] ensure_tracks: skipped renegotiation for {peer_id} — not stable");
-            }
+            Self::renegotiate(entry, peer_id, app).await?;
         }
 
         Ok(())
@@ -1769,10 +1902,7 @@ impl WebRTCManager {
 
             *entry.video_track.lock().await = Some(track.clone());
 
-            // Trigger renegotiation (skip if not in stable state)
-            if !self.try_renegotiate(&entry.pc, peer_id, app).await? {
-                log::warn!("[webrtc] add_video: skipped renegotiation for {peer_id} — not stable");
-            }
+            Self::renegotiate(entry, peer_id, app).await?;
         }
 
         // Store track at manager level for late-joining peers
@@ -1815,9 +1945,7 @@ impl WebRTCManager {
             *entry.video_track.lock().await = Some(track_low.clone());
             *entry.video_quality_tier.lock().await = VideoQualityTier::Low;
 
-            if !self.try_renegotiate(&entry.pc, peer_id, app).await? {
-                log::warn!("[webrtc] add_video_dual: skipped renegotiation for {peer_id}");
-            }
+            Self::renegotiate(entry, peer_id, app).await?;
         }
 
         *self.local_video_track_low.lock().await = Some(track_low.clone());
@@ -1872,9 +2000,7 @@ impl WebRTCManager {
             let track_local: Arc<dyn TrackLocal + Send + Sync> = new_track.clone();
             entry.pc.add_track(track_local).await
                 .map_err(|e| format!("add_video_track to {peer_id}: {e}"))?;
-            if !self.try_renegotiate(&entry.pc, peer_id, app).await? {
-                log::warn!("[webrtc] set_quality: skipped renegotiation for {peer_id}");
-            }
+            Self::renegotiate(entry, peer_id, app).await?;
         }
 
         *entry.video_track.lock().await = Some(new_track);
@@ -1907,10 +2033,7 @@ impl WebRTCManager {
                 }
             }
 
-            // Trigger renegotiation (skip if not in stable state)
-            if !self.try_renegotiate(&entry.pc, peer_id, app).await? {
-                log::warn!("[webrtc] remove_video: skipped renegotiation for {peer_id} — not stable");
-            }
+            Self::renegotiate(entry, peer_id, app).await?;
         }
 
         Ok(())
@@ -2126,6 +2249,17 @@ m=application 9
 
     type Events = tokio::sync::mpsc::UnboundedReceiver<(String, Value)>;
 
+    /// Test control over the signaling between the two managers.
+    #[derive(Default)]
+    struct Signaling {
+        /// While locked, nothing is delivered (signals still in flight).
+        gate: Mutex<()>,
+        /// Deliver the next answer only after the offer that follows it, as
+        /// concurrent frontend calls can.
+        swap_answer: AtomicBool,
+        offers: AtomicUsize,
+    }
+
     /// Route one side's signaling events into the other manager, as
     /// networkStore does over the signal transport, and forward every other
     /// event to the returned receiver for the test to inspect.
@@ -2135,10 +2269,35 @@ m=application 9
         target: Arc<WebRTCManager>,
         target_sink: SharedSink,
         media: Arc<MediaManager>,
+        signaling: Arc<Signaling>,
     ) -> Events {
         let (tx, rest) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn(async move {
-            while let Some((name, p)) = rx.recv().await {
+            let mut delayed = std::collections::VecDeque::new();
+            loop {
+                let next = match delayed.pop_front() {
+                    Some(event) => Some(event),
+                    None => rx.recv().await,
+                };
+                let Some((name, p)) = next else { break };
+                if name == "webrtc_answer" && signaling.swap_answer.swap(false, Ordering::AcqRel) {
+                    let offer = loop {
+                        let event = rx.recv().await.expect("an offer after the answer");
+                        if event.0 == "webrtc_offer" {
+                            break event;
+                        }
+                        delayed.push_back(event);
+                    };
+                    delayed.push_front((name, p));
+                    delayed.push_front(offer);
+                    continue;
+                }
+                if name == "webrtc_offer" {
+                    signaling.offers.fetch_add(1, Ordering::AcqRel);
+                }
+                if name.starts_with("webrtc_offer") || name.starts_with("webrtc_answer") {
+                    drop(signaling.gate.lock().await);
+                }
                 let s = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
                 let r = match name.as_str() {
                     "webrtc_offer" => target.handle_offer(from, s("sdp"), false, &media, &target_sink).await,
@@ -2169,7 +2328,9 @@ m=application 9
         alice: Arc<WebRTCManager>,
         bob: Arc<WebRTCManager>,
         alice_sink: SharedSink,
+        bob_sink: SharedSink,
         media: Arc<MediaManager>,
+        signaling: Arc<Signaling>,
         /// Non-signaling events emitted by alice's / bob's manager.
         alice_events: Events,
         bob_events: Events,
@@ -2198,9 +2359,10 @@ m=application 9
         let (bob_tx, bob_rx) = tokio::sync::mpsc::unbounded_channel::<(String, Value)>();
         let alice_sink: SharedSink = Arc::new(alice_tx);
         let bob_sink: SharedSink = Arc::new(bob_tx);
-        let alice_events = pump(alice_rx, "alice", bob.clone(), bob_sink.clone(), media.clone());
-        let bob_events = pump(bob_rx, "bob", alice.clone(), alice_sink.clone(), media.clone());
-        let mut pair = Pair { alice, bob, alice_sink, media, alice_events, bob_events };
+        let signaling = Arc::new(Signaling::default());
+        let alice_events = pump(alice_rx, "alice", bob.clone(), bob_sink.clone(), media.clone(), signaling.clone());
+        let bob_events = pump(bob_rx, "bob", alice.clone(), alice_sink.clone(), media.clone(), signaling.clone());
+        let mut pair = Pair { alice, bob, alice_sink, bob_sink, media, signaling, alice_events, bob_events };
         with_timeout(pair.alice.create_offer("bob", &pair.media, &pair.alice_sink)).await.unwrap();
         assert!(next_named(&mut pair.alice_events, "webrtc_connected", Duration::from_secs(15)).await.is_some());
         assert!(next_named(&mut pair.bob_events, "webrtc_connected", Duration::from_secs(15)).await.is_some());
@@ -2321,12 +2483,154 @@ m=application 9
         assert!(alice_conn.being_replaced.load(Ordering::Acquire), "the old connection was retired");
     }
 
+    // ── Renegotiation while another one is in progress, and glare ──────────
+
+    /// Send media on a track until the test ends: `on_track` fires on the
+    /// first packet, so a `webrtc_track` event proves that media arrived.
+    fn feed(track: Arc<TrackLocalStaticSample>) {
+        tokio::spawn(async move {
+            loop {
+                let _ = track
+                    .write_sample(&webrtc::media::Sample {
+                        data: vec![0, 0, 0, 1, 0x65, 1, 2, 3].into(),
+                        duration: Duration::from_millis(20),
+                        ..Default::default()
+                    })
+                    .await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+    }
+
+    async fn share_audio(mgr: &WebRTCManager, sink: &SharedSink) {
+        feed(with_timeout(mgr.add_audio_track_to_all(sink)).await.unwrap());
+    }
+
+    async fn share_video(mgr: &WebRTCManager, sink: &SharedSink) {
+        feed(with_timeout(mgr.add_video_track_to_all(sink)).await.unwrap());
+    }
+
+    /// The kinds of the next `count` remote tracks, sorted, and no more after them.
+    async fn received_kinds(events: &mut Events, count: usize) -> Vec<String> {
+        let mut kinds = Vec::new();
+        for _ in 0..count {
+            let Some(track) = next_named(events, "webrtc_track", Duration::from_secs(8)).await else { break };
+            kinds.push(track["kind"].as_str().unwrap().to_string());
+        }
+        while let Some(track) = next_named(events, "webrtc_track", Duration::from_millis(500)).await {
+            kinds.push(format!("unexpected {}", track["kind"]));
+        }
+        kinds.sort();
+        kinds
+    }
+
+    async fn assert_settled(mgr: &WebRTCManager, peer: &str) {
+        let (pc, conn) = entry_parts(mgr, peer).await;
+        let neg = conn.negotiation.lock().await;
+        assert_eq!(pc.signaling_state(), RTCSignalingState::Stable, "to {peer}");
+        assert!(!neg.owed && neg.held_offer.is_none() && neg.parked_offer.is_none(), "to {peer}");
+    }
+
+    /// Tracks added and removed while an offer is unanswered are announced once
+    /// it is answered, all in one offer. Checked from the side that yields on
+    /// glare and from the one that does not.
+    #[tokio::test]
+    async fn track_changes_during_a_negotiation_share_one_later_offer() {
+        for from_alice in [true, false] {
+            let mut pair = connected_pair().await;
+            let (mgr, sink, peer, events) = if from_alice {
+                (&pair.alice, &pair.alice_sink, "bob", &mut pair.bob_events)
+            } else {
+                (&pair.bob, &pair.bob_sink, "alice", &mut pair.alice_events)
+            };
+            let in_flight = pair.signaling.gate.lock().await;
+            let offers_before = pair.signaling.offers.load(Ordering::Acquire);
+            share_audio(mgr, sink).await;
+            share_video(mgr, sink).await;
+            with_timeout(mgr.remove_video_tracks_from_all(sink)).await.unwrap();
+            share_video(mgr, sink).await;
+            assert!(entry_parts(mgr, peer).await.1.negotiation.lock().await.owed);
+            drop(in_flight);
+
+            assert_eq!(received_kinds(events, 2).await, ["audio", "video"], "from_alice={from_alice}");
+            assert_eq!(pair.signaling.offers.load(Ordering::Acquire) - offers_before, 2);
+            assert_settled(&pair.alice, "bob").await;
+            assert_settled(&pair.bob, "alice").await;
+        }
+    }
+
+    /// Both sides offer before either offer arrives: both get the other's media,
+    /// also when the two offers add different kinds of media.
+    #[tokio::test]
+    async fn simultaneous_offers_both_get_through() {
+        for (alice_video, bob_video) in [(false, false), (true, false), (false, true)] {
+            let mut pair = connected_pair().await;
+            let in_flight = pair.signaling.gate.lock().await;
+            for (mgr, sink, video) in [
+                (&pair.alice, &pair.alice_sink, alice_video),
+                (&pair.bob, &pair.bob_sink, bob_video),
+            ] {
+                if video {
+                    share_video(mgr, sink).await;
+                } else {
+                    share_audio(mgr, sink).await;
+                }
+            }
+            drop(in_flight);
+
+            let kind = |video| if video { "video" } else { "audio" };
+            let (at_bob, at_alice) = tokio::join!(
+                received_kinds(&mut pair.bob_events, 1),
+                received_kinds(&mut pair.alice_events, 1),
+            );
+            assert_eq!(at_bob, [kind(alice_video)], "bob, alice_video={alice_video} bob_video={bob_video}");
+            assert_eq!(at_alice, [kind(bob_video)], "alice, alice_video={alice_video} bob_video={bob_video}");
+            assert_settled(&pair.alice, "bob").await;
+            assert_settled(&pair.bob, "alice").await;
+            assert!(pair.alice.send("bob", "still-open".into()).await.unwrap());
+        }
+    }
+
+    /// Alice answers bob's offer and offers at once; bob handles her offer
+    /// before her answer. That is not glare, so her offer must not be lost.
+    #[tokio::test]
+    async fn an_offer_that_overtakes_an_answer_is_applied_after_it() {
+        let mut pair = connected_pair().await;
+        let in_flight = pair.signaling.gate.lock().await;
+        share_audio(&pair.bob, &pair.bob_sink).await;
+        // Alice's own offer yields to bob's, so she offers right after answering.
+        share_video(&pair.alice, &pair.alice_sink).await;
+        pair.signaling.swap_answer.store(true, Ordering::Release);
+        drop(in_flight);
+
+        assert_eq!(received_kinds(&mut pair.bob_events, 1).await, ["video"]);
+        assert_eq!(received_kinds(&mut pair.alice_events, 1).await, ["audio"]);
+        assert_settled(&pair.alice, "bob").await;
+        assert_settled(&pair.bob, "alice").await;
+    }
+
+    #[test]
+    fn sdp_versions_mark_late_descriptions_as_stale() {
+        let sdp = "v=0\r\no=- 42 987654321 IN IP4 0.0.0.0\r\ns=-\r\n";
+        let mut sender = Negotiation::default();
+        let first = sender.stamp(sdp);
+        assert_eq!(first, "v=0\r\no=- 42 1 IN IP4 0.0.0.0\r\ns=-\r\n");
+        let second = sender.stamp(sdp);
+
+        let mut receiver = Negotiation::default();
+        assert!(!receiver.is_stale(&first));
+        receiver.applied_remote(&second);
+        assert!(receiver.is_stale(&first) && receiver.is_stale(&second));
+        assert!(!receiver.is_stale(&sender.stamp(sdp)));
+        assert!(!receiver.is_stale("v=0\r\n"), "without a version nothing is assumed");
+    }
+
     #[test]
     fn retire_claims_the_disconnect_only_once() {
-        let conn = ConnState::new();
+        let conn = ConnState::new(false);
         assert!(conn.retire());
         assert!(!conn.retire());
-        let replaced = ConnState::new();
+        let replaced = ConnState::new(false);
         replaced.being_replaced.store(true, Ordering::Release);
         assert!(!replaced.retire(), "a replaced connection never reports");
     }
