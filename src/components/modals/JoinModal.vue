@@ -101,15 +101,12 @@ async function join() {
 
     // -- 2. Connect to the inviter's signal server (LAN endpoints)
     let connected = false
-    for (const ep of invite.endpoints) {
-        joiningLabel.value = `Connecting via ${ep.type === 'lan' ? 'local network' : 'internet'}…`
-      try {
-        await invoke('lan_connect_peer', { userId: invite.userId, addr: ep.addr, port: ep.port })
-        connected = true
-        break
-      } catch {
-        // Try next endpoint
-      }
+    joiningLabel.value = 'Connecting directly…'
+    try {
+      await invoke('lan_connect_peer', { userId: invite.userId, endpoints: invite.endpoints })
+      connected = true
+    } catch {
+      // Handled below
     }
 
     // No direct/LAN endpoint worked — fall back to rendezvous signaling

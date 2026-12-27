@@ -1858,7 +1858,7 @@ export const useNetworkStore = defineStore('network', () => {
    * Called from JoinModal (Priority 2) and mDNS auto-discover (Priority 1).
    */
   async function connectViaDirect(userId: string, addr: string, port: number): Promise<void> {
-    await invoke('lan_connect_peer', { userId, addr, port })
+    await invoke('lan_connect_peer', { userId, endpoints: [{ addr, port }] })
   }
 
   /**
@@ -2063,7 +2063,7 @@ export const useNetworkStore = defineStore('network', () => {
     logger.info('network', 'mDNS peer discovered:', userId, `${addr}:${port}`)
 
     try {
-      await invoke('lan_connect_peer', { userId, addr, port })
+      await invoke('lan_connect_peer', { userId, endpoints: [{ addr, port }] })
       // Perfect negotiation: lower userId is "impolite" and initiates.
       // Higher userId is "polite" and waits for an offer.
       if (localUserId < userId) {

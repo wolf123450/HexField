@@ -22,18 +22,20 @@
 /// the signal is delivered directly without touching the rendezvous server.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
+use futures_util::stream::FuturesUnordered;
 use futures_util::{SinkExt, StreamExt};
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use serde_json::{json, Value};
 use crate::event_sink::SharedSink;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::Mutex;
-use tokio_tungstenite::{accept_async, tungstenite::Message as WsMessage};
+use tokio_tungstenite::{accept_async, tungstenite::Message as WsMessage, MaybeTlsStream, WebSocketStream};
 
 /// Monotonically increasing counter used to give each `register_peer` call a
 /// unique generation ID so that stale cleanup tasks cannot remove a newer entry.
@@ -46,6 +48,35 @@ pub type LanPeers = Mutex<HashMap<String, (u64, UnboundedSender<Value>)>>;
 
 // ── Local WS signal server ─────────────────────────────────────────────────
 
+/// Bind `port` (0 = OS-assigned) for IPv6 and IPv4 on one socket, so an invite
+/// can offer both kinds of address with the same port. Falls back to IPv4 only
+/// where IPv6 is switched off.
+fn bind_signal_listener(port: u16) -> std::io::Result<TcpListener> {
+    let bind = |addr: SocketAddr| -> std::io::Result<TcpListener> {
+        let socket = socket2::Socket::new(
+            socket2::Domain::for_address(addr),
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )?;
+        if addr.is_ipv6() {
+            // Windows defaults to IPv6 only.
+            socket.set_only_v6(false)?;
+        }
+        // What tokio's own bind does. On Windows the option means something
+        // else: it lets another program take over the port.
+        #[cfg(unix)]
+        socket.set_reuse_address(true)?;
+        socket.set_nonblocking(true)?;
+        socket.bind(&addr.into())?;
+        socket.listen(1024)?;
+        TcpListener::from_std(socket.into())
+    };
+    bind((Ipv6Addr::UNSPECIFIED, port).into()).or_else(|e| {
+        log::info!("[LAN] No dual-stack listener ({}), using IPv4 only", e);
+        bind((Ipv4Addr::UNSPECIFIED, port).into())
+    })
+}
+
 /// Bind a TCP listener on `port` (0 = OS-assigned), spawn the accept loop,
 /// return the bound port.
 pub async fn start_lan_server(
@@ -53,8 +84,7 @@ pub async fn start_lan_server(
     lan_peers: Arc<LanPeers>,
     port: u16,
 ) -> Result<u16, String> {
-    let listener = TcpListener::bind(("0.0.0.0", port))
-        .await
+    let listener = bind_signal_listener(port)
         .map_err(|e| format!("LAN listener bind failed: {}", e))?;
 
     let port = listener
@@ -138,11 +168,67 @@ async fn handle_incoming_lan_connection(
 
 // ── Outgoing LAN client ────────────────────────────────────────────────────
 
-/// Connect to another peer's LAN signal server.
+/// An address a peer's signal server may be reachable at (invite endpoint).
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct SignalEndpoint {
+    pub addr: String,
+    pub port: u16,
+}
+
+impl SignalEndpoint {
+    /// `ws://` URL; IPv6 addresses need brackets.
+    fn url(&self) -> String {
+        match self.addr.parse::<Ipv6Addr>() {
+            Ok(v6) => format!("ws://[{}]:{}", v6, self.port),
+            Err(_) => format!("ws://{}:{}", self.addr, self.port),
+        }
+    }
+}
+
+/// Give up on a peer's addresses after this long. An address behind a NAT or
+/// firewall does not answer at all, and the OS would wait 20 s or more. Long
+/// enough for three TCP connection retries (after 1, 3 and 7 s).
+const DIAL_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Invites come from other people: don't let one make us dial a long list.
+const MAX_DIAL_ENDPOINTS: usize = 8;
+
+/// Dial all endpoints at once and keep the first that completes a WebSocket
+/// handshake. The other attempts are dropped before they send anything.
+async fn dial_first(
+    endpoints: &[SignalEndpoint],
+) -> Result<(WebSocketStream<MaybeTlsStream<TcpStream>>, String), String> {
+    let mut attempts: FuturesUnordered<_> = endpoints
+        .iter()
+        .take(MAX_DIAL_ENDPOINTS)
+        .map(|ep| async move {
+            let url = ep.url();
+            match tokio::time::timeout(DIAL_TIMEOUT, tokio_tungstenite::connect_async(&url)).await {
+                Ok(Ok((ws, _))) => Ok((ws, url)),
+                Ok(Err(e)) => Err(format!("{}: {}", url, e)),
+                Err(_) => Err(format!("{}: timed out", url)),
+            }
+        })
+        .collect();
+
+    let mut errors = Vec::new();
+    while let Some(attempt) = attempts.next().await {
+        match attempt {
+            Ok(connected) => return Ok(connected),
+            Err(e) => errors.push(e),
+        }
+    }
+    if errors.is_empty() {
+        errors.push("no address to connect to".to_string());
+    }
+    Err(format!("[LAN] connect failed: {}", errors.join("; ")))
+}
+
+/// Connect to another peer's LAN signal server, at whichever of its
+/// `endpoints` answers first.
 pub async fn connect_to_lan_peer(
     user_id: String,
-    addr: String,
-    port: u16,
+    endpoints: Vec<SignalEndpoint>,
     local_user_id: String,
     lan_peers: Arc<LanPeers>,
     app: SharedSink,
@@ -156,12 +242,8 @@ pub async fn connect_to_lan_peer(
         }
     }
 
-    let url = format!("ws://{}:{}", addr, port);
-    log::info!("[LAN] Connecting to peer {} at {}", user_id, url);
-
-    let (ws, _) = tokio_tungstenite::connect_async(&url)
-        .await
-        .map_err(|e| format!("[LAN] connect to {} failed: {}", url, e))?;
+    log::info!("[LAN] Connecting to peer {} at {} address(es)", user_id, endpoints.len());
+    let (ws, url) = dial_first(&endpoints).await?;
 
     let (mut sink, mut source) = ws.split();
 
@@ -173,7 +255,7 @@ pub async fn connect_to_lan_peer(
     .await
     .map_err(|e| e.to_string())?;
 
-    log::info!("[LAN] Connected to peer {} (outgoing)", user_id);
+    log::info!("[LAN] Connected to peer {} at {} (outgoing)", user_id, url);
     let uid = user_id.clone();
     let peers2 = Arc::clone(&lan_peers);
     let app2 = app.clone();
@@ -386,4 +468,112 @@ pub fn get_primary_local_ip() -> IpAddr {
         .local_addr()
         .map(|a| a.ip())
         .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
+}
+
+/// The public IPv6 address this machine uses for the internet, if it has one.
+/// Same trick as `get_primary_local_ip`: no packet is sent.
+pub fn get_public_ipv6() -> Option<Ipv6Addr> {
+    let socket = std::net::UdpSocket::bind("[::]:0").ok()?;
+    socket.connect("[2001:4860:4860::8888]:80").ok()?;
+    match socket.local_addr().ok()?.ip() {
+        IpAddr::V6(v6) if is_public_ipv6(&v6) => Some(v6),
+        _ => None,
+    }
+}
+
+/// Native global unicast (2000::/3). Leaves out the Teredo (2001::/32) and 6to4
+/// (2002::/16) tunnels, which rarely accept incoming connections.
+fn is_public_ipv6(addr: &Ipv6Addr) -> bool {
+    let s = addr.segments();
+    let teredo = s[0] == 0x2001 && s[1] == 0;
+    let six_to_four = s[0] == 0x2002;
+    (s[0] & 0xe000) == 0x2000 && !teredo && !six_to_four
+}
+
+/// Addresses of this machine for invites and join capsules: the LAN address,
+/// then the public IPv6 address, which needs no port mapping (the router's
+/// firewall may still block it).
+pub fn local_endpoints(port: u16) -> Vec<Value> {
+    let mut endpoints = vec![json!({
+        "type": "lan",
+        "addr": get_primary_local_ip().to_string(),
+        "port": port,
+    })];
+    if let Some(v6) = get_public_ipv6() {
+        endpoints.push(json!({ "type": "direct", "addr": v6.to_string(), "port": port }));
+    }
+    endpoints
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn endpoint(addr: &str, port: u16) -> SignalEndpoint {
+        SignalEndpoint { addr: addr.to_string(), port }
+    }
+
+    /// Accept one WebSocket on `listener` and hand back its first message.
+    async fn first_message(listener: TcpListener) -> Option<String> {
+        let (stream, _) = listener.accept().await.ok()?;
+        let mut ws = accept_async(stream).await.ok()?;
+        match ws.next().await? {
+            Ok(WsMessage::Text(t)) => Some(t.to_string()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn urls_put_ipv6_in_brackets() {
+        assert_eq!(endpoint("192.168.1.5", 4000).url(), "ws://192.168.1.5:4000");
+        assert_eq!(endpoint("2600:1700::5", 4000).url(), "ws://[2600:1700::5]:4000");
+    }
+
+    #[test]
+    fn only_native_global_ipv6_counts_as_public() {
+        let public = |a: &str| is_public_ipv6(&a.parse().unwrap());
+        assert!(public("2600:1700:abcd::5"));
+        assert!(public("2a02:8108::1"));
+        for not_public in ["::1", "fe80::1", "fd12:3456::1", "::ffff:192.0.2.1", "2002:c000:201::1", "2001:0:53aa::1"] {
+            assert!(!public(not_public), "{not_public}");
+        }
+    }
+
+    #[tokio::test]
+    async fn listener_accepts_ipv4_and_ipv6_on_one_port() {
+        let listener = bind_signal_listener(0).unwrap();
+        let addr = listener.local_addr().unwrap();
+        TcpStream::connect(("127.0.0.1", addr.port())).await.unwrap();
+        if addr.is_ipv6() {
+            TcpStream::connect(("::1", addr.port())).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn an_address_that_never_answers_does_not_delay_the_one_that_works() {
+        // Accepts TCP but never answers the WebSocket handshake.
+        let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let good = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoints = [
+            endpoint("127.0.0.1", silent.local_addr().unwrap().port()),
+            endpoint("127.0.0.1", good.local_addr().unwrap().port()),
+        ];
+        let host = tokio::spawn(first_message(good));
+
+        let started = std::time::Instant::now();
+        let (mut ws, url) = dial_first(&endpoints).await.unwrap();
+        assert!(started.elapsed() < DIAL_TIMEOUT / 2);
+        assert_eq!(url, endpoints[1].url());
+        ws.send(WsMessage::Text("hi".into())).await.unwrap();
+        assert_eq!(host.await.unwrap().as_deref(), Some("hi"));
+    }
+
+    #[tokio::test]
+    async fn dialing_reports_every_failed_address() {
+        // Bind and drop, so nothing listens on the port.
+        let port = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+        let err = dial_first(&[endpoint("127.0.0.1", port), endpoint("::1", port)]).await.unwrap_err();
+        assert!(err.contains("127.0.0.1") && err.contains("[::1]"), "{err}");
+        assert!(dial_first(&[]).await.is_err());
+    }
 }

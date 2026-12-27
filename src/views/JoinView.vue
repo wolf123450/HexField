@@ -49,24 +49,21 @@ onMounted(async () => {
 
     const invite = decodeInvite(param)
 
-    // Try each direct/LAN endpoint until one connects.
+    // Try all direct/LAN endpoints at once; the first to answer is used.
     let connected = false
-    for (const ep of invite.endpoints) {
-      try {
-        statusMsg.value = `Connecting via ${ep.type === 'lan' ? 'local network' : 'direct'}…`
-        await invoke('lan_connect_peer', { userId: invite.userId, addr: ep.addr, port: ep.port })
-        connected = true
-        break
-      } catch {
-        // try next endpoint
-      }
+    statusMsg.value = 'Connecting directly…'
+    try {
+      await invoke('lan_connect_peer', { userId: invite.userId, endpoints: invite.endpoints })
+      connected = true
+    } catch {
+      // Handled below
     }
 
     // No direct/LAN endpoint worked (no port forward, different networks, or
     // the invite carried none at all) — fall back to rendezvous signaling
     // (network-compatibility-plan step 1.1). `signal_send` on the Rust side
     // already prefers a direct LAN route when one is registered, so this only
-    // changes behavior when the loop above found nothing.
+    // changes behavior when the direct attempt above failed.
     if (!connected) {
       try {
         statusMsg.value = 'Falling back to rendezvous signaling…'

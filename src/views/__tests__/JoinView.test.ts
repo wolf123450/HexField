@@ -102,13 +102,22 @@ beforeEach(() => {
 describe('JoinView — rendezvous signaling fallback', () => {
   it('skips the rendezvous fallback when a direct/LAN endpoint connects', async () => {
     routeParams.inviteCode = encodeInvite(baseInvite({
-      endpoints: [{ type: 'lan', addr: '192.168.1.5', port: 4000 }],
+      endpoints: [
+        { type: 'lan', addr: '192.168.1.5', port: 4000 },
+        { type: 'direct', addr: '2600:1700::5', port: 4000 },
+      ],
       rendezvous: 'https://rdv.example',
     }))
 
     const wrapper = await mountJoinView()
 
-    expect(invokeImpl).toHaveBeenCalledWith('lan_connect_peer', { userId: 'user-host', addr: '192.168.1.5', port: 4000 })
+    expect(invokeImpl).toHaveBeenCalledWith('lan_connect_peer', {
+      userId: 'user-host',
+      endpoints: [
+        { type: 'lan', addr: '192.168.1.5', port: 4000 },
+        { type: 'direct', addr: '2600:1700::5', port: 4000 },
+      ],
+    })
     expect(networkStoreMock.connectRendezvousForJoin).not.toHaveBeenCalled()
     expect(networkStoreMock.connectToPeer).toHaveBeenCalledWith('user-host')
     expect(wrapper.text()).not.toContain('error')

@@ -37,6 +37,10 @@ A QR code or `hexfield://` link encodes:
 }
 ```
 
+`endpoints` holds the LAN address, the public IPv6 address and the UPnP-mapped
+IPv4 address, as far as each exists. The recipient dials all of them at once and
+uses the first that answers.
+
 Generated with the `qrcode` npm package (SVG output, displayed in-app). The recipient scans with their phone camera or another HexField instance.
 
 **Server invite via QR**: New member connects directly to the owner (or any online member who can relay), presents the token, and receives the signed server manifest + member list.
