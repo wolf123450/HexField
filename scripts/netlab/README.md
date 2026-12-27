@@ -124,6 +124,37 @@ PC), `reconnect_attempts`, `downtime_ms` and `max_gap_ms`.
 sudo PROBE=… bash scripts/netlab/netlab.sh case rb symmetric cone yes turn - pass relay route lan rebind
 ```
 
+### Voice rows (plan step 6b)
+
+An event column of
+`voice:<loss %>:<jitter ms>:<round trip ms>:<silence ms>[:<freeze ms>]` adds a voice
+stage after the echoes: both sides send a synthetic Opus tone for `VOICE_SECS`
+(default 30). The row fails at stage `media` when either direction exceeds a
+limit, when the receiver saw less than 90% of the stream, or when RTCP gave no
+round-trip time. The result has `media.up` (joiner to host) and `media.down`.
+The voice also runs through the app's playout buffer: `silence` limits the holes
+a listener would hear, and `playout` lists what was rebuilt or concealed.
+
+With a fifth value the joiner also shares a synthetic screen (H.264, 640x360,
+1.5 Mbit/s). The row fails when the host's picture stands still for longer, or
+when it shows less than 90% of the frames sent since its first picture. The first
+picture must arrive within 5 s (`start_ms`, approximate). Video starts while voice is
+still negotiating, so the rows also test postponed and simultaneous offers. The
+result is in `media.video`.
+
+`netem` applies to each link, and a packet crosses two links each way, so
+`delay 75ms loss 1%` means 150 ms and about 2% loss one way.
+
+These rows ask the STUN server twice, because one lost STUN packet can stop the
+connection (see `cone-fwd-stun-lossy`) and they are not about that.
+
+The round trip is the median of one sample per second. RTCP uses the wall clock,
+and WSL2 can step it by almost a second, which shifts a single sample by as much.
+
+```bash
+sudo PROBE=… bash scripts/netlab/netlab.sh case v cone cone yes stun "delay 75ms 10ms loss 1%" pass direct route lan voice:5:30:400:100
+```
+
 ## Reading the matrix
 
 Each row has an expected outcome that matches what the code does **today**. The

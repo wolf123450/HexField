@@ -19,7 +19,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -28,6 +28,8 @@ use tokio::sync::Mutex;
 use webrtc::media::Sample;
 use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 use webrtc::track::track_remote::TrackRemote;
+
+use crate::voice_playout::VoicePlayout;
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
@@ -39,6 +41,19 @@ const OPUS_FRAME_SAMPLES: usize = 960;
 const VAD_THRESHOLD: f32 = 0.01;
 /// How many consecutive silent frames before marking not-speaking (15 × 20ms = 300ms).
 const VAD_SILENCE_FRAMES: u32 = 15;
+/// Packet loss the voice encoder prepares for. Above 0 it adds a low-bitrate
+/// copy of each frame to the next packet (in-band FEC).
+const VOICE_EXPECTED_LOSS_PCT: i32 = 10;
+/// Least time between keyframes made because a viewer asked for one.
+const KEYFRAME_REQUEST_INTERVAL: Duration = Duration::from_millis(500);
+
+/// The Opus encoder for outgoing voice.
+pub fn voice_encoder() -> Result<opus::Encoder, opus::Error> {
+    let mut encoder = opus::Encoder::new(48000, opus::Channels::Mono, opus::Application::Voip)?;
+    encoder.set_inband_fec(true)?;
+    encoder.set_packet_loss_perc(VOICE_EXPECTED_LOSS_PCT)?;
+    Ok(encoder)
+}
 
 // ── Device info ──────────────────────────────────────────────────────────────
 
@@ -72,7 +87,7 @@ struct RemotePlayback {
     /// cpal output stream handle (keeps it alive).
     _output_stream: cpal::Stream,
     /// Task that reads RTP → decodes Opus → feeds output buffer.
-    decode_task: tokio::task::JoinHandle<()>,
+    receive_task: tokio::task::JoinHandle<()>,
 }
 
 // SAFETY: `cpal::Stream` is `!Send` on some platforms (e.g. macOS CoreAudio).
@@ -124,6 +139,8 @@ pub struct MediaManager {
     capturer: Box<dyn crate::capture::ScreenCapturer>,
     /// Set to true when a new peer joins to force the encoder to emit an IDR keyframe.
     force_keyframe: Arc<AtomicBool>,
+    /// When a viewer's keyframe request was last granted.
+    keyframe_requested_at: std::sync::Mutex<Option<Instant>>,
 }
 
 impl MediaManager {
@@ -147,6 +164,7 @@ impl MediaManager {
             device_watcher: Arc::new(Mutex::new(None)),
             capturer: crate::capture::create(),
             force_keyframe: Arc::new(AtomicBool::new(false)),
+            keyframe_requested_at: std::sync::Mutex::new(None),
         }
     }
 
@@ -370,7 +388,7 @@ impl MediaManager {
         let app_clone = app.clone();
         let encode_handle = tokio::task::spawn(async move {
             let mut encoder =
-                match opus::Encoder::new(48000, opus::Channels::Mono, opus::Application::Voip) {
+                match voice_encoder() {
                     Ok(e) => e,
                     Err(e) => {
                         log::error!("[media] opus encoder init failed: {e}");
@@ -564,7 +582,7 @@ impl MediaManager {
     // ── Remote audio playback ────────────────────────────────────────────────
 
     /// Handle an incoming remote audio track from a peer.
-    /// Spawns a decode+playback pipeline: TrackRemote → Opus decode → cpal output.
+    /// Received packets go into a `VoicePlayout`; the output device pulls from it.
     pub async fn handle_remote_audio_track(
         &self,
         peer_id: String,
@@ -599,22 +617,27 @@ impl MediaManager {
             buffer_size: cpal::BufferSize::Default,
         };
 
-        // Sample-level ring buffer: decoded PCM from the decode task → cpal output callback.
-        // Using VecDeque avoids the partial-frame-drop bug that occurs with mpsc channels
-        // when cpal's output buffer size doesn't align with the Opus frame size (960 samples).
-        let pcm_buf: Arc<std::sync::Mutex<std::collections::VecDeque<f32>>> =
-            Arc::new(std::sync::Mutex::new(std::collections::VecDeque::with_capacity(48000)));
-        let pcm_buf_for_output = pcm_buf.clone();
+        let playout = Arc::new(std::sync::Mutex::new(VoicePlayout::new()?));
+        let playout_for_output = playout.clone();
+        let (speaking_tx, mut speaking_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
 
         let deafened = self.deafened.clone();
         let peer_volumes = self.peer_volumes.clone();
         let pid_for_output = peer_id.clone();
 
-        // cpal output stream — pulls decoded PCM and plays it
+        // cpal output stream — pulls PCM from the playout buffer and plays it
         let output_stream = device
             .build_output_stream(
                 &config,
                 move |output: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                    {
+                        let mut playout = playout_for_output.lock().unwrap();
+                        playout.fill(output);
+                        if let Some(speaking) = playout.take_speaking_change() {
+                            let _ = speaking_tx.send(speaking);
+                        }
+                    }
+                    // Playout keeps running while deafened, so no old audio waits for the end of it.
                     if deafened.load(Ordering::Relaxed) {
                         output.fill(0.0);
                         return;
@@ -627,9 +650,8 @@ impl MediaManager {
                         .and_then(|pv| pv.get(&pid_for_output).map(|p| p.volume))
                         .unwrap_or(1.0);
 
-                    let mut buf = pcm_buf_for_output.lock().unwrap();
                     for sample in output.iter_mut() {
-                        *sample = buf.pop_front().unwrap_or(0.0) * volume;
+                        *sample *= volume;
                     }
                 },
                 move |err| {
@@ -643,97 +665,34 @@ impl MediaManager {
             .play()
             .map_err(|e| format!("output stream play failed: {e}"))?;
 
-        // Decode task: reads RTP from TrackRemote, decodes Opus, sends PCM
-        let pid_for_task = peer_id.clone();
-        let app_for_vad = app.clone();
-        let decode_task = tokio::task::spawn(async move {
-            let mut decoder = match opus::Decoder::new(48000, opus::Channels::Mono) {
-                Ok(d) => d,
-                Err(e) => {
-                    log::error!("[media] opus decoder init failed for {pid_for_task}: {e}");
-                    return;
-                }
+        // Speaking events. The channel closes with the output stream, i.e. when
+        // playback for this peer stops.
+        let pid_for_vad = peer_id.clone();
+        tokio::spawn(async move {
+            let emit = |speaking: bool| {
+                let _ = app.emit("media_vad", serde_json::json!({ "userId": pid_for_vad, "speaking": speaking }));
             };
-
-            let mut decode_buf = vec![0f32; OPUS_FRAME_SAMPLES];
-            let mut vad_speaking = false;
-            let mut vad_silence_count: u32 = 0;
-
-            loop {
-                match track.read_rtp().await {
-                    Ok((pkt, _attr)) => {
-                        let decoded_len = match decoder
-                            .decode_float(&pkt.payload, &mut decode_buf, false)
-                        {
-                            Ok(n) => n,
-                            Err(e) => {
-                                log::warn!("[media] opus decode error for {pid_for_task}: {e}");
-                                continue;
-                            }
-                        };
-
-                        let pcm = &decode_buf[..decoded_len];
-
-                        // VAD for remote peer
-                        let rms: f32 =
-                            (pcm.iter().map(|s| s * s).sum::<f32>() / pcm.len() as f32).sqrt();
-
-                        if rms > VAD_THRESHOLD {
-                            vad_silence_count = 0;
-                            if !vad_speaking {
-                                vad_speaking = true;
-                                let _ = app_for_vad.emit(
-                                    "media_vad",
-                                    serde_json::json!({
-                                        "userId": pid_for_task,
-                                        "speaking": true,
-                                    }),
-                                );
-                            }
-                        } else {
-                            vad_silence_count += 1;
-                            if vad_speaking && vad_silence_count >= VAD_SILENCE_FRAMES {
-                                vad_speaking = false;
-                                let _ = app_for_vad.emit(
-                                    "media_vad",
-                                    serde_json::json!({
-                                        "userId": pid_for_task,
-                                        "speaking": false,
-                                    }),
-                                );
-                            }
-                        }
-
-                        let mut buf = pcm_buf.lock().unwrap();
-                        buf.extend(pcm.iter());
-                        // Cap at 1 second to prevent unbounded latency buildup
-                        while buf.len() > 48000 {
-                            buf.pop_front();
-                        }
-                    }
-                    Err(e) => {
-                        log::debug!("[media] track read ended for {pid_for_task}: {e}");
-                        break;
-                    }
-                }
+            while let Some(speaking) = speaking_rx.recv().await {
+                emit(speaking);
             }
-
-            // Mark not-speaking when track ends
-            let _ = app_for_vad.emit(
-                "media_vad",
-                serde_json::json!({
-                    "userId": pid_for_task,
-                    "speaking": false,
-                }),
-            );
+            emit(false);
         });
 
-        // Store playback state (keeps cpal stream + decode task alive)
+        // Receive task: RTP packets → playout buffer
+        let pid_for_task = peer_id.clone();
+        let receive_task = tokio::task::spawn(async move {
+            while let Ok((pkt, _attr)) = track.read_rtp().await {
+                playout.lock().unwrap().push(pkt.header.sequence_number, pkt.payload);
+            }
+            log::debug!("[media] audio track from {pid_for_task} ended: {:?}", playout.lock().unwrap().stats());
+        });
+
+        // Store playback state (keeps cpal stream + receive task alive)
         self.remote_playback.lock().await.insert(
             peer_id,
             RemotePlayback {
                 _output_stream: output_stream,
-                decode_task,
+                receive_task,
             },
         );
 
@@ -743,7 +702,7 @@ impl MediaManager {
     /// Stop playback for a specific remote peer.
     pub async fn stop_remote_playback(&self, peer_id: &str) {
         if let Some(playback) = self.remote_playback.lock().await.remove(peer_id) {
-            playback.decode_task.abort();
+            playback.receive_task.abort();
         }
     }
 
@@ -751,7 +710,7 @@ impl MediaManager {
     pub async fn stop_all_remote_playback(&self) {
         let mut playback = self.remote_playback.lock().await;
         for (_, entry) in playback.drain() {
-            entry.decode_task.abort();
+            entry.receive_task.abort();
         }
     }
 
@@ -866,6 +825,22 @@ impl MediaManager {
     /// Called when a new peer joins and needs to start decoding immediately.
     pub fn request_keyframe(&self) {
         self.force_keyframe.store(true, Ordering::Release);
+    }
+
+    /// A viewer lost the picture and asks for a keyframe (RTCP PLI). Limited in
+    /// rate, because keyframes are large and every viewer gets them; a viewer
+    /// that still has no picture asks again.
+    pub fn request_keyframe_for_viewer(&self) {
+        let mut last = self.keyframe_requested_at.lock().unwrap();
+        if last.is_none_or(|t| t.elapsed() >= KEYFRAME_REQUEST_INTERVAL) {
+            *last = Some(Instant::now());
+            self.request_keyframe();
+        }
+    }
+
+    /// Take a pending keyframe request, for an encoder outside `capture`.
+    pub fn take_keyframe_request(&self) -> bool {
+        self.force_keyframe.swap(false, Ordering::AcqRel)
     }
 
     // ── Video receive helpers ────────────────────────────────────────────────

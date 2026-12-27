@@ -171,13 +171,13 @@ pub async fn media_start_screen_share(
     let (video_track, video_track_high) = if dual {
         let (low, high) = state
             .webrtc_manager
-            .add_video_tracks_dual(&crate::event_sink::from_app(&app))
+            .add_video_tracks_dual(&crate::event_sink::from_app(&app), &state.media_manager)
             .await?;
         (low, Some(high))
     } else {
         let track = state
             .webrtc_manager
-            .add_video_track_to_all(&crate::event_sink::from_app(&app))
+            .add_video_track_to_all(&crate::event_sink::from_app(&app), &state.media_manager)
             .await?;
         (track, None)
     };
@@ -225,6 +225,6 @@ pub async fn webrtc_set_peer_quality(
     };
     state
         .webrtc_manager
-        .set_peer_video_quality(&peer_id, quality_tier, &crate::event_sink::from_app(&app))
+        .set_peer_video_quality(&peer_id, quality_tier, &crate::event_sink::from_app(&app), &state.media_manager)
         .await
 }

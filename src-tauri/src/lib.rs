@@ -10,6 +10,7 @@ mod db;
 mod commands;
 pub mod event_sink;
 pub mod rendezvous;
+pub mod rtp_stats;
 #[cfg(feature = "native-media")]
 mod capture;
 #[cfg(not(mobile))]
@@ -20,6 +21,10 @@ mod upnp;
 pub mod media_manager;
 #[cfg(feature = "native-media")]
 pub mod webrtc_manager;
+#[cfg(feature = "native-media")]
+mod video_receive;
+#[cfg(feature = "native-media")]
+mod voice_playout;
 
 use commands::archive_commands::*;
 use commands::attachment_commands::*;

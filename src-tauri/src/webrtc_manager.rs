@@ -41,19 +41,21 @@ use webrtc::peer_connection::policy::ice_transport_policy::RTCIceTransportPolicy
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::peer_connection::signaling_state::RTCSignalingState;
 use webrtc::peer_connection::RTCPeerConnection;
+use webrtc::rtcp::payload_feedbacks::full_intra_request::FullIntraRequest;
+use webrtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use webrtc::rtp_transceiver::rtp_codec::{RTCRtpCodecCapability, RTPCodecType};
 use webrtc::rtp_transceiver::rtp_receiver::RTCRtpReceiver;
+use webrtc::rtp_transceiver::rtp_sender::RTCRtpSender;
 use webrtc::rtp_transceiver::RTCRtpTransceiver;
+use webrtc::stats::StatsReportType;
 use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 use webrtc::track::track_local::TrackLocal;
 use webrtc::track::track_remote::TrackRemote;
 
-// H.264 RTP depacketizer — reassembles FU-A fragments and STAP-A aggregates into
-// complete NAL units (Annex-B format) that openh264 can decode.
-use rtp::codecs::h264::H264Packet;
-use rtp::packetizer::Depacketizer;
-
 use crate::media_manager::MediaManager;
+use crate::rtp_stats::RtpReceiveStats;
+use crate::video_receive::VideoReceiver;
+use crate::voice_playout::VoicePlayout;
 
 // ── Event payload types ─────────────────────────────────────────────────────
 
@@ -504,6 +506,194 @@ fn is_new_remote_session(current_remote_sdp: Option<&str>, offer_sdp: &str) -> b
     }
 }
 
+/// What RTCP says about the audio this side sends to a peer.
+#[derive(Debug, Clone, Default)]
+pub struct AudioSendStats {
+    pub packets_sent: u64,
+    /// Packets the peer reported missing.
+    pub packets_lost: i64,
+    /// Round-trip time from the peer's last receiver report, if one arrived.
+    pub rtt_ms: Option<f64>,
+}
+
+/// Read an audio sender's RTCP until the sender stops. webrtc-rs processes incoming
+/// RTCP (receiver reports: loss and round-trip time) only while someone reads it.
+fn read_sender_rtcp(sender: Arc<RTCRtpSender>) {
+    tokio::spawn(async move { while sender.read_rtcp().await.is_ok() {} });
+}
+
+/// The same for a video sender. Reading also makes webrtc-rs answer NACKs (it
+/// sends the missing packets again). A viewer that lost the picture asks for a
+/// keyframe (PLI or FIR).
+fn read_video_sender_rtcp(sender: Arc<RTCRtpSender>, media_manager: Arc<MediaManager>) {
+    tokio::spawn(async move {
+        while let Ok((packets, _attr)) = sender.read_rtcp().await {
+            let wants_keyframe = packets.iter().any(|p| {
+                let p = p.as_any();
+                p.is::<PictureLossIndication>() || p.is::<FullIntraRequest>()
+            });
+            if wants_keyframe {
+                media_manager.request_keyframe_for_viewer();
+            }
+        }
+    });
+}
+
+/// Read a receiver's RTCP until the receiver stops. The sender reports are what
+/// lets our receiver reports carry the timestamps for the peer's round-trip time.
+fn read_receiver_rtcp(receiver: Arc<RTCRtpReceiver>) {
+    tokio::spawn(async move { while receiver.read_rtcp().await.is_ok() {} });
+}
+
+/// How often (in packets) a headless sink gets `media_audio_stats`: 0.5 s of audio.
+const HEADLESS_STATS_EVERY: u64 = 25;
+
+/// Video packets to queue while a frame is being decoded.
+const VIDEO_QUEUE_PACKETS: usize = 2048;
+
+/// How far behind the newest packet SRTP still accepts one. The default (64) is
+/// a fifth of a second of video, so retransmitted packets would be thrown away
+/// as replays on any longer round trip.
+const SRTP_REPLAY_WINDOW: usize = 4096;
+
+/// Headless stand-in for playback: play the track to nowhere, at the pace of a
+/// sound card, and report how it arrives and what a listener would hear.
+async fn measure_remote_audio(track: Arc<TrackRemote>, peer_id: String, app: SharedSink) {
+    let playout = match VoicePlayout::new() {
+        Ok(p) => Arc::new(std::sync::Mutex::new(p)),
+        Err(e) => {
+            log::error!("[webrtc] voice playout init failed: {e}");
+            return;
+        }
+    };
+    let playing = playout.clone();
+    let player = tokio::spawn(async move {
+        // 10 ms device buffers. Missed ticks are caught up, as a sound card would.
+        let mut ticker = tokio::time::interval(std::time::Duration::from_millis(10));
+        let mut out = [0f32; 480];
+        loop {
+            ticker.tick().await;
+            playing.lock().unwrap().fill(&mut out);
+        }
+    });
+    let mut stats = RtpReceiveStats::new(track.codec().capability.clock_rate);
+    while let Ok((pkt, _attr)) = track.read_rtp().await {
+        stats.record(pkt.header.sequence_number, pkt.header.timestamp, std::time::Instant::now());
+        let heard = {
+            let mut playout = playout.lock().unwrap();
+            playout.push(pkt.header.sequence_number, pkt.payload);
+            playout.stats()
+        };
+        if stats.received() % HEADLESS_STATS_EVERY == 0 {
+            let _ = app.emit(
+                "media_audio_stats",
+                serde_json::json!({
+                    "userId": peer_id,
+                    "received": stats.received(),
+                    "expected": stats.expected(),
+                    "lossPct": stats.loss_pct(),
+                    "jitterMs": stats.jitter_ms(),
+                    "maxGapMs": stats.max_gap_ms(),
+                    "playout": heard,
+                }),
+            );
+        }
+    }
+    player.abort();
+    log::debug!("[webrtc] audio track from {peer_id} ended");
+}
+
+/// Receive one remote video track: RTP → whole H.264 frames in order → JPEG →
+/// `media_video_frame` events. Asks the sender for a keyframe when the picture
+/// is lost.
+async fn receive_video(
+    track: Arc<TrackRemote>,
+    peer_id: String,
+    pc: std::sync::Weak<RTCPeerConnection>,
+    app: SharedSink,
+) {
+    let mut decoder = match openh264::decoder::Decoder::new() {
+        Ok(d) => d,
+        Err(e) => {
+            log::error!("[webrtc] H.264 decoder init failed: {e}");
+            return;
+        }
+    };
+
+    // Read in a task of its own: `read_rtp` must not be cancelled by the timer below.
+    let (tx, mut rx) = tokio::sync::mpsc::channel(VIDEO_QUEUE_PACKETS);
+    let ssrc = track.ssrc();
+    let pid = peer_id.clone();
+    tokio::spawn(async move {
+        loop {
+            match track.read_rtp().await {
+                Ok((pkt, _attr)) => {
+                    if tx.send((pkt, std::time::Instant::now())).await.is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    log::debug!("[webrtc] video track read ended for {pid}: {e}");
+                    break;
+                }
+            }
+        }
+    });
+
+    let mut receiver = VideoReceiver::default();
+    let mut frame_number: u64 = 0;
+    loop {
+        let retry = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let wake = receiver.deadline().map_or(retry, |d| d.min(retry));
+        // Packets first: one that is already queued may fill the gap.
+        tokio::select! {
+            biased;
+            packet = rx.recv() => {
+                let Some((pkt, arrival)) = packet else { break };
+                receiver.push(pkt.header.sequence_number, pkt.header.marker, pkt.payload, arrival);
+            }
+            _ = tokio::time::sleep_until(wake.into()) => {}
+        }
+        // A slow decoder must not make packets look late: only give up on a gap
+        // when everything that arrived has been looked at.
+        while let Ok((pkt, arrival)) = rx.try_recv() {
+            receiver.push(pkt.header.sequence_number, pkt.header.marker, pkt.payload, arrival);
+        }
+        while let Some(frame) = receiver.pop(std::time::Instant::now()) {
+            match MediaManager::decode_to_data_url(&mut decoder, &frame) {
+                Ok(Some(data_url)) => {
+                    frame_number += 1;
+                    let mut event = serde_json::json!({
+                        "userId": peer_id,
+                        "frameNumber": frame_number,
+                        "dataUrl": data_url,
+                    });
+                    if app.app_handle().is_none() {
+                        event["stats"] = serde_json::json!(receiver.stats());
+                    }
+                    let _ = app.emit("media_video_frame", event);
+                }
+                Ok(None) => {} // the decoder needs more data
+                Err(e) => {
+                    log::debug!("[webrtc] H.264 decode failed for {peer_id}: {e}");
+                    receiver.decode_failed();
+                }
+            }
+        }
+        if receiver.wants_keyframe(std::time::Instant::now()) {
+            let Some(pc) = pc.upgrade() else { break };
+            log::debug!("[webrtc] asking {peer_id} for a keyframe");
+            let pli = PictureLossIndication { sender_ssrc: 0, media_ssrc: ssrc };
+            if let Err(e) = pc.write_rtcp(&[Box::new(pli)]).await {
+                log::debug!("[webrtc] keyframe request to {peer_id} failed: {e}");
+            }
+        }
+    }
+    log::debug!("[webrtc] video from {peer_id} ended: {:?}", receiver.stats());
+
+    let _ = app.emit("media_video_frame_ended", serde_json::json!({ "userId": peer_id }));
+}
+
 impl WebRTCManager {
     pub fn new() -> Self {
         WebRTCManager {
@@ -580,6 +770,7 @@ impl WebRTCManager {
         setting_engine.set_mid_generator(move |_| {
             format!("m{mid_prefix}-{}", next_mid.fetch_add(1, Ordering::Relaxed))
         });
+        setting_engine.set_srtp_replay_protection_window(SRTP_REPLAY_WINDOW);
         if relay_only {
             setting_engine.set_ice_timeouts(
                 Some(RELAY_ICE_DISCONNECTED),
@@ -776,13 +967,14 @@ impl WebRTCManager {
             })
         }));
 
-        // Incoming remote media track → route audio to MediaManager, log video
+        // Incoming remote media track → playback (audio) or frame events (video)
+        let pc_track = Arc::downgrade(&pc);
         let app_track = app.clone();
         let pid_track = peer_id.clone();
         let media_mgr = media_manager.clone();
         pc.on_track(Box::new(
             move |track: Arc<TrackRemote>,
-                  _receiver: Arc<RTCRtpReceiver>,
+                  receiver: Arc<RTCRtpReceiver>,
                   _transceiver: Arc<RTCRtpTransceiver>| {
                 let app2 = app_track.clone();
                 let pid2 = pid_track.clone();
@@ -809,10 +1001,11 @@ impl WebRTCManager {
                     },
                 );
 
+                read_receiver_rtcp(receiver);
                 if kind == "audio" {
-                    // Audio playback needs the Tauri handle; headless sinks ignore remote audio.
+                    // Audio playback needs the Tauri handle; headless sinks only measure it.
                     let Some(app3) = app2.app_handle() else {
-                        log::debug!("[webrtc] no app handle — ignoring remote audio from {pid2}");
+                        tokio::spawn(measure_remote_audio(track, pid2, app2));
                         return Box::pin(async {});
                     };
                     let pid3 = pid2.clone();
@@ -826,81 +1019,7 @@ impl WebRTCManager {
                         }
                     });
                 } else {
-                    // Video tracks — depacketize RTP → decode H.264 → JPEG → emit frame events
-                    let track_clone = track.clone();
-                    let pid3 = pid2.clone();
-                    let app3 = app2.clone();
-                    tokio::spawn(async move {
-                        let mut decoder = match openh264::decoder::Decoder::new() {
-                            Ok(d) => d,
-                            Err(e) => {
-                                log::error!("[webrtc] H.264 decoder init failed: {e}");
-                                return;
-                            }
-                        };
-
-                        // Depacketizer reassembles FU-A fragments and STAP-A aggregates
-                        // into complete Annex-B NAL units for the openh264 decoder.
-                        let mut h264_depacketizer = H264Packet::default();
-                        let mut frame_number: u64 = 0;
-
-                        loop {
-                            match track_clone.read_rtp().await {
-                                Ok((pkt, _attr)) => {
-                                    // Depacketize RTP payload into H.264 NAL unit(s)
-                                    let nal_data = match h264_depacketizer
-                                        .depacketize(&pkt.payload)
-                                    {
-                                        Ok(data) => data,
-                                        Err(e) => {
-                                            log::debug!(
-                                                "[webrtc] H.264 depacketize error for {pid3}: {e}"
-                                            );
-                                            continue;
-                                        }
-                                    };
-
-                                    // Empty means FU-A fragment still accumulating
-                                    if nal_data.is_empty() {
-                                        continue;
-                                    }
-
-                                    match MediaManager::decode_to_data_url(
-                                        &mut decoder,
-                                        &nal_data,
-                                    ) {
-                                        Ok(Some(data_url)) => {
-                                            frame_number += 1;
-                                            let _ = app3.emit(
-                                                "media_video_frame",
-                                                serde_json::json!({
-                                                    "userId": pid3,
-                                                    "frameNumber": frame_number,
-                                                    "dataUrl": data_url,
-                                                }),
-                                            );
-                                        }
-                                        Ok(None) => {
-                                            // Decoder needs more data
-                                        }
-                                        Err(e) => {
-                                            log::debug!("[webrtc] H.264 decode (transient): {e}");
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    log::debug!("[webrtc] video track read ended for {pid3}: {e}");
-                                    break;
-                                }
-                            }
-                        }
-
-                        // No frame file to clean up anymore
-                        let _ = app3.emit(
-                            "media_video_frame_ended",
-                            serde_json::json!({ "userId": pid3 }),
-                        );
-                    });
+                    tokio::spawn(receive_video(track, pid2, pc_track.clone(), app2));
                 }
 
                 Box::pin(async {})
@@ -976,6 +1095,10 @@ impl WebRTCManager {
         let dc_watchdog = dc.clone();
         let pid_watchdog = peer_id.clone();
         let app_watchdog = app.clone();
+        // webrtc-rs runs the open handler and the message reader as separate
+        // tasks, so the first messages can be read before the handler is done.
+        let (ready_tx, ready_rx) = tokio::sync::watch::channel(false);
+        let ready_tx = Arc::new(ready_tx);
 
         dc.on_open(Box::new(move || {
             let slot2 = slot_open.clone();
@@ -989,6 +1112,7 @@ impl WebRTCManager {
             let dc_wd = dc_watchdog.clone();
             let pid_wd = pid_watchdog.clone();
             let app_wd = app_watchdog.clone();
+            let ready = ready_tx.clone();
             Box::pin(async move {
                 *slot2.lock().await = Some(dc2);
                 let connection_type = match pc2.upgrade() {
@@ -1000,6 +1124,7 @@ impl WebRTCManager {
                     "webrtc_connected",
                     ConnectedEvent { user_id: pid2, connection_type: connection_type.map(ConnectionType::as_str) },
                 );
+                ready.send_replace(true);
                 Self::spawn_stall_watchdog(manager2, pid_wd, dc_wd, slot_wd, media2, app_wd);
             })
         }));
@@ -1009,7 +1134,11 @@ impl WebRTCManager {
         dc.on_message(Box::new(move |msg: DataChannelMessage| {
             let pid2 = pid_msg.clone();
             let app2 = app_msg.clone();
+            let mut ready = ready_rx.clone();
             Box::pin(async move {
+                // Until then a reply would find no channel, and the frontend
+                // does not know the peer is connected.
+                let _ = ready.wait_for(|open| *open).await;
                 if let Ok(text) = String::from_utf8(msg.data.to_vec()) {
                     let _ = app2.emit("webrtc_data", DataEvent { from: pid2, payload: text });
                 }
@@ -1721,6 +1850,26 @@ impl WebRTCManager {
         self.connection_type(peer_id).await != Some(ConnectionType::Relay)
     }
 
+    /// RTCP view of the audio sent to `peer_id`; `None` when none is being sent.
+    pub async fn audio_send_stats(&self, peer_id: &str) -> Option<AudioSendStats> {
+        let pc = self.peers.lock().await.get(peer_id)?.pc.clone();
+        let mut out = None;
+        for report in pc.get_stats().await.reports.into_values() {
+            match report {
+                StatsReportType::OutboundRTP(s) if s.kind == "audio" => {
+                    out.get_or_insert_with(AudioSendStats::default).packets_sent = s.packets_sent;
+                }
+                StatsReportType::RemoteInboundRTP(s) if s.kind == "audio" => {
+                    let stats = out.get_or_insert_with(AudioSendStats::default);
+                    stats.packets_lost = s.packets_lost;
+                    stats.rtt_ms = s.round_trip_time;
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
     /// Returns user IDs of peers whose data channel is open.
     pub async fn get_connected_peers(&self) -> Vec<String> {
         let peers = self.peers.lock().await;
@@ -1761,11 +1910,12 @@ impl WebRTCManager {
             }
             // Add the track to this peer connection
             let track_local: Arc<dyn TrackLocal + Send + Sync> = track.clone();
-            entry
+            let sender = entry
                 .pc
                 .add_track(track_local)
                 .await
                 .map_err(|e| format!("add_track to {peer_id}: {e}"))?;
+            read_sender_rtcp(sender);
 
             // Store a clone in the entry
             *entry.audio_track.lock().await = Some(track.clone());
@@ -1842,8 +1992,9 @@ impl WebRTCManager {
             if this_audio.is_none() {
                 drop(this_audio);
                 let track_local: Arc<dyn TrackLocal + Send + Sync> = track.clone();
-                entry.pc.add_track(track_local).await
+                let sender = entry.pc.add_track(track_local).await
                     .map_err(|e| format!("add_track audio to {peer_id}: {e}"))?;
+                read_sender_rtcp(sender);
                 *entry.audio_track.lock().await = Some(track);
                 needs_reneg = true;
             }
@@ -1855,8 +2006,9 @@ impl WebRTCManager {
             if this_video.is_none() {
                 drop(this_video);
                 let track_local: Arc<dyn TrackLocal + Send + Sync> = track.clone();
-                entry.pc.add_track(track_local).await
+                let sender = entry.pc.add_track(track_local).await
                     .map_err(|e| format!("add_track video to {peer_id}: {e}"))?;
+                read_video_sender_rtcp(sender, media_manager.clone());
                 *entry.video_track.lock().await = Some(track);
                 needs_reneg = true;
                 // Force an IDR keyframe so the new peer can decode immediately
@@ -1876,6 +2028,7 @@ impl WebRTCManager {
     pub async fn add_video_track_to_all(
         &self,
         app: &SharedSink,
+        media_manager: &Arc<MediaManager>,
     ) -> Result<Arc<TrackLocalStaticSample>, String> {
         let track = Arc::new(TrackLocalStaticSample::new(
             RTCRtpCodecCapability {
@@ -1894,11 +2047,12 @@ impl WebRTCManager {
                 continue;
             }
             let track_local: Arc<dyn TrackLocal + Send + Sync> = track.clone();
-            entry
+            let sender = entry
                 .pc
                 .add_track(track_local)
                 .await
                 .map_err(|e| format!("add_video_track to {peer_id}: {e}"))?;
+            read_video_sender_rtcp(sender, media_manager.clone());
 
             *entry.video_track.lock().await = Some(track.clone());
 
@@ -1916,6 +2070,7 @@ impl WebRTCManager {
     pub async fn add_video_tracks_dual(
         &self,
         app: &SharedSink,
+        media_manager: &Arc<MediaManager>,
     ) -> Result<(Arc<TrackLocalStaticSample>, Arc<TrackLocalStaticSample>), String> {
         let make_track = || {
             Arc::new(TrackLocalStaticSample::new(
@@ -1940,8 +2095,9 @@ impl WebRTCManager {
                 continue;
             }
             let track_local: Arc<dyn TrackLocal + Send + Sync> = track_low.clone();
-            entry.pc.add_track(track_local).await
+            let sender = entry.pc.add_track(track_local).await
                 .map_err(|e| format!("add_video_track_low to {peer_id}: {e}"))?;
+            read_video_sender_rtcp(sender, media_manager.clone());
             *entry.video_track.lock().await = Some(track_low.clone());
             *entry.video_quality_tier.lock().await = VideoQualityTier::Low;
 
@@ -1961,6 +2117,7 @@ impl WebRTCManager {
         peer_id: &str,
         tier: VideoQualityTier,
         app: &SharedSink,
+        media_manager: &Arc<MediaManager>,
     ) -> Result<(), String> {
         let peers = self.peers.lock().await;
         let entry = peers.get(peer_id)
@@ -1998,11 +2155,14 @@ impl WebRTCManager {
 
         if !replaced {
             let track_local: Arc<dyn TrackLocal + Send + Sync> = new_track.clone();
-            entry.pc.add_track(track_local).await
+            let sender = entry.pc.add_track(track_local).await
                 .map_err(|e| format!("add_video_track to {peer_id}: {e}"))?;
+            read_video_sender_rtcp(sender, media_manager.clone());
             Self::renegotiate(entry, peer_id, app).await?;
         }
 
+        // The two tiers are separate encodes: the viewer needs a keyframe of the new one.
+        media_manager.request_keyframe();
         *entry.video_track.lock().await = Some(new_track);
         *entry.video_quality_tier.lock().await = tier;
 
@@ -2348,8 +2508,8 @@ m=application 9
         }
     }
 
-    /// Alice (the offerer) connected to bob; both data channels open.
-    async fn connected_pair() -> Pair {
+    /// Alice (the offerer) has started to connect to bob.
+    async fn connecting_pair() -> Pair {
         let alice = test_manager();
         alice.set_local_user_id("alice".into());
         let bob = test_manager();
@@ -2362,8 +2522,14 @@ m=application 9
         let signaling = Arc::new(Signaling::default());
         let alice_events = pump(alice_rx, "alice", bob.clone(), bob_sink.clone(), media.clone(), signaling.clone());
         let bob_events = pump(bob_rx, "bob", alice.clone(), alice_sink.clone(), media.clone(), signaling.clone());
-        let mut pair = Pair { alice, bob, alice_sink, bob_sink, media, signaling, alice_events, bob_events };
+        let pair = Pair { alice, bob, alice_sink, bob_sink, media, signaling, alice_events, bob_events };
         with_timeout(pair.alice.create_offer("bob", &pair.media, &pair.alice_sink)).await.unwrap();
+        pair
+    }
+
+    /// Alice (the offerer) connected to bob; both data channels open.
+    async fn connected_pair() -> Pair {
+        let mut pair = connecting_pair().await;
         assert!(next_named(&mut pair.alice_events, "webrtc_connected", Duration::from_secs(15)).await.is_some());
         assert!(next_named(&mut pair.bob_events, "webrtc_connected", Duration::from_secs(15)).await.is_some());
         pair
@@ -2373,6 +2539,37 @@ m=application 9
         let peers = mgr.peers.lock().await;
         let e = peers.get(peer).expect("peer entry");
         (e.pc.clone(), e.conn.clone())
+    }
+
+    /// A message can arrive before our open handler has stored the channel. It
+    /// must wait: a reply would find no channel and be dropped, and the frontend
+    /// would see data from a peer that is not connected yet.
+    #[tokio::test]
+    async fn a_message_waits_until_the_channel_is_ready_for_a_reply() {
+        let mut pair = connecting_pair().await;
+        let slot = with_timeout(async {
+            loop {
+                if let Some(entry) = pair.bob.peers.lock().await.get("alice") {
+                    break entry.conn.dc.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        // Keep bob's open handler from finishing while alice's message arrives.
+        let held = slot.lock().await;
+        assert!(held.is_none(), "bob's channel opened too early for this test");
+        assert!(next_named(&mut pair.alice_events, "webrtc_connected", Duration::from_secs(15)).await.is_some());
+        assert!(pair.alice.send("bob", "first".into()).await.unwrap());
+        let early = next_named(&mut pair.bob_events, "webrtc_data", Duration::from_millis(500)).await;
+        assert!(early.is_none(), "the message overtook the open handler");
+        drop(held);
+
+        assert!(next_named(&mut pair.bob_events, "webrtc_connected", Duration::from_secs(5)).await.is_some());
+        let data = next_named(&mut pair.bob_events, "webrtc_data", Duration::from_secs(5)).await;
+        assert_eq!(data.expect("the held message")["payload"], "first");
+        assert!(pair.bob.send("alice", "reply".into()).await.unwrap());
+        assert!(next_named(&mut pair.alice_events, "webrtc_data", Duration::from_secs(5)).await.is_some());
     }
 
     /// The remote closed the data channel (its SCTP side went away) while the
@@ -2506,8 +2703,8 @@ m=application 9
         feed(with_timeout(mgr.add_audio_track_to_all(sink)).await.unwrap());
     }
 
-    async fn share_video(mgr: &WebRTCManager, sink: &SharedSink) {
-        feed(with_timeout(mgr.add_video_track_to_all(sink)).await.unwrap());
+    async fn share_video(mgr: &WebRTCManager, sink: &SharedSink, media: &Arc<MediaManager>) {
+        feed(with_timeout(mgr.add_video_track_to_all(sink, media)).await.unwrap());
     }
 
     /// The kinds of the next `count` remote tracks, sorted, and no more after them.
@@ -2546,9 +2743,9 @@ m=application 9
             let in_flight = pair.signaling.gate.lock().await;
             let offers_before = pair.signaling.offers.load(Ordering::Acquire);
             share_audio(mgr, sink).await;
-            share_video(mgr, sink).await;
+            share_video(mgr, sink, &pair.media).await;
             with_timeout(mgr.remove_video_tracks_from_all(sink)).await.unwrap();
-            share_video(mgr, sink).await;
+            share_video(mgr, sink, &pair.media).await;
             assert!(entry_parts(mgr, peer).await.1.negotiation.lock().await.owed);
             drop(in_flight);
 
@@ -2571,7 +2768,7 @@ m=application 9
                 (&pair.bob, &pair.bob_sink, bob_video),
             ] {
                 if video {
-                    share_video(mgr, sink).await;
+                    share_video(mgr, sink, &pair.media).await;
                 } else {
                     share_audio(mgr, sink).await;
                 }
@@ -2599,7 +2796,7 @@ m=application 9
         let in_flight = pair.signaling.gate.lock().await;
         share_audio(&pair.bob, &pair.bob_sink).await;
         // Alice's own offer yields to bob's, so she offers right after answering.
-        share_video(&pair.alice, &pair.alice_sink).await;
+        share_video(&pair.alice, &pair.alice_sink, &pair.media).await;
         pair.signaling.swap_answer.store(true, Ordering::Release);
         drop(in_flight);
 
