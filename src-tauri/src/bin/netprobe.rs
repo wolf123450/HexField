@@ -349,7 +349,9 @@ impl log::Log for StderrLogger {
     }
     fn log(&self, r: &log::Record) {
         if self.enabled(r.metadata()) {
-            eprintln!("[{:5}] {}: {}", r.level(), r.target(), r.args());
+            static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+            let secs = START.get_or_init(Instant::now).elapsed().as_secs_f64();
+            eprintln!("{secs:8.3} [{:5}] {}: {}", r.level(), r.target(), r.args());
         }
     }
     fn flush(&self) {}
@@ -401,6 +403,7 @@ struct Probe {
 /// Pictures decoded from the peer's video.
 struct VideoRx {
     frames: u64,
+    first: Instant,
     last: Instant,
     max_freeze: Duration,
     /// `VideoReceiveStats` of the receive path.
@@ -463,6 +466,7 @@ impl Probe {
             "rtt_ms": median(&self.voice_rtts.lock().unwrap()),
             "video": self.video_rx.as_ref().map(|v| json!({
                 "frames": v.frames,
+                "active_ms": (v.last - v.first).as_millis() as u64,
                 "max_freeze_ms": v.max_freeze.as_millis() as u64,
                 "stats": v.stats,
             })),
@@ -569,6 +573,7 @@ impl Probe {
                 let now = Instant::now();
                 let rx = self.video_rx.get_or_insert(VideoRx {
                     frames: 0,
+                    first: now,
                     last: now,
                     max_freeze: Duration::ZERO,
                     stats: Value::Null,
@@ -704,12 +709,19 @@ async fn send_voice(track: &TrackLocalStaticSample) -> Result<(), String> {
     }
 }
 
+const VIDEO_FPS: u32 = 30;
+
+/// Limit for the time from sharing the screen to the first picture. It covers
+/// the voice negotiations still running, the video's own and a keyframe
+/// request: several round trips, with signaling (TCP) retransmits on a lossy link.
+const MAX_VIDEO_START_MS: u64 = 5_000;
+
 /// Send a moving picture as H.264 in real time: 640x360, 30 frames a second,
 /// about 1.5 Mbit/s, with keyframes only at the start and when a viewer asks.
 async fn send_video(track: &TrackLocalStaticSample, media: &MediaManager, sent: &AtomicU64) -> Result<(), String> {
     const W: usize = 640;
     const H: usize = 360;
-    const FPS: u32 = 30;
+    const FPS: u32 = VIDEO_FPS;
     let config = openh264::encoder::EncoderConfig::new()
         .max_frame_rate(openh264::encoder::FrameRate::from_hz(FPS as f32))
         .bitrate(openh264::encoder::BitRate::from_bps(1_500_000))
@@ -819,19 +831,21 @@ fn judge_video(sent: u64, host: &Value, max_freeze_ms: u64) -> (Value, Vec<Strin
     }
     let frames = rx["frames"].as_u64().unwrap_or(0);
     let freeze = rx["max_freeze_ms"].as_u64().unwrap_or(0);
-    if (frames as f64) < sent as f64 * MIN_MEDIA_COVERAGE {
-        problems.push(format!("video: only {frames} of {sent} frames shown"));
+    // Frames sent before the first picture count as start-up time, not as loss.
+    let active_ms = rx["active_ms"].as_u64().unwrap_or(0);
+    let start_ms = (sent * 1000 / u64::from(VIDEO_FPS)).saturating_sub(active_ms);
+    let expected = active_ms * u64::from(VIDEO_FPS) / 1000;
+    if (frames as f64) < expected as f64 * MIN_MEDIA_COVERAGE {
+        problems.push(format!("video: only {frames} of {expected} frames shown since the first picture"));
+    }
+    if start_ms > MAX_VIDEO_START_MS {
+        problems.push(format!("video: first picture after {start_ms} ms > {MAX_VIDEO_START_MS} ms"));
     }
     if freeze > max_freeze_ms {
         problems.push(format!("video: picture stood still for {freeze} ms > {max_freeze_ms} ms"));
     }
-    (json!({ "sent": sent, "shown": frames, "max_freeze_ms": freeze, "stats": rx["stats"] }), problems)
+    (json!({ "sent": sent, "shown": frames, "start_ms": start_ms, "max_freeze_ms": freeze, "stats": rx["stats"] }), problems)
 }
-
-/// How long to wait for the host's voice before video starts. Until it arrives
-/// the voice renegotiations are still running, and the manager skips the one for
-/// a track that is added meanwhile.
-const VIDEO_START_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Joiner's voice stage: send and receive for `secs`, then collect both halves.
 async fn run_voice(probe: &mut Probe, peer: &str, secs: u64, limits: &MediaLimits, result: &mut Value) -> bool {
@@ -840,10 +854,8 @@ async fn run_voice(probe: &mut Probe, peer: &str, secs: u64, limits: &MediaLimit
         return false;
     }
     if limits.freeze_ms.is_some() {
-        let give_up = Instant::now() + VIDEO_START_TIMEOUT;
-        while probe.audio_rx.is_none() && Instant::now() < give_up {
-            probe.next(Instant::now() + Duration::from_millis(100)).await;
-        }
+        // Started while the voice renegotiations still run: the manager must
+        // announce the video afterwards.
         if let Err(e) = probe.start_video().await {
             result["error"] = json!(format!("start video: {e}"));
             return false;
@@ -1702,9 +1714,14 @@ mod tests {
 
     #[test]
     fn video_needs_most_frames_and_no_long_freeze() {
-        let host = |frames: u64, freeze: u64| json!({ "video": { "frames": frames, "max_freeze_ms": freeze } });
-        assert!(judge_video(900, &host(880, 500), 800).1.is_empty());
-        assert_eq!(judge_video(900, &host(500, 900), 800).1.len(), 2);
+        let host = |frames: u64, active_ms: u64, freeze: u64| {
+            json!({ "video": { "frames": frames, "active_ms": active_ms, "max_freeze_ms": freeze } })
+        };
+        assert!(judge_video(900, &host(880, 29_500, 500), 800).1.is_empty());
+        assert_eq!(judge_video(900, &host(500, 29_500, 900), 800).1.len(), 2);
+        // 4 s to the first picture is start-up, 10 s is too long.
+        assert!(judge_video(900, &host(770, 26_000, 500), 800).1.is_empty());
+        assert_eq!(judge_video(900, &host(600, 20_000, 500), 800).1.len(), 1);
         assert_eq!(judge_video(900, &json!({ "video": null }), 800).1.len(), 1);
     }
 

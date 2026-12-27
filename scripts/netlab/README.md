@@ -137,7 +137,10 @@ a listener would hear, and `playout` lists what was rebuilt or concealed.
 
 With a fifth value the joiner also shares a synthetic screen (H.264, 640x360,
 1.5 Mbit/s). The row fails when the host's picture stands still for longer, or
-when it shows less than 90% of the frames. The result is in `media.video`.
+when it shows less than 90% of the frames sent since its first picture. The first
+picture must arrive within 5 s (`start_ms`, approximate). Video starts while voice is
+still negotiating, so the rows also test postponed and simultaneous offers. The
+result is in `media.video`.
 
 `netem` applies to each link, and a packet crosses two links each way, so
 `delay 75ms loss 1%` means 150 ms and about 2% loss one way.

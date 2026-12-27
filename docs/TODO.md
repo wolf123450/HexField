@@ -366,7 +366,7 @@
     - [x] RTCP was never read, so webrtc-rs ignored receiver reports (no round-trip time). Read it for audio senders and receivers
     - [x] Voice loss concealment: `voice_playout.rs` (adaptive jitter buffer, Opus in-band FEC and PLC); the lab voice rows also limit audible silence
     - [x] Screen share loss recovery: `video_receive.rs` (reorder, wait for retransmits, skip to a keyframe), NACK and PLI answered by the sender, SRTP replay window 64 → 4096; lab rows `cone-fwd-screen`, `cone-fwd-screen-lossy`
-    - [ ] A renegotiation skipped because the PC is not `Stable` (`try_renegotiate` returns false) is never retried: a screen share started while voice is still negotiating never reaches that peer (seen 1 in 5 on the lossy link; the probe now waits)
+    - [x] A renegotiation skipped because the PC was not `Stable` was never retried (a screen share started while voice was still negotiating never reached that peer), and simultaneous offers left both sides waiting (webrtc-rs has no working rollback). The manager now remembers the owed offer and sends one when the negotiation ends; the lower user ID yields on glare
     - [ ] A keyframe request waits for the next captured frame, and Windows captures only on change, so a viewer who loses the picture of a static screen sees the old one until something moves. Re-encode the last frame instead
   - [ ] 7 — IPv6 endpoints in invites, double-NAT lab row, UPnP IPv6/PCP evaluation
   - [ ] 8 — Deploy default infra (GCP e2-micro + Caddy + Cloudflare TURN, needs 1.0) with usage alerts at 80% of free tiers; real-world validation across home / hotspot / guest Wi-Fi
