@@ -22,7 +22,7 @@ optional, and the app always tries the direct path first.
 | TURN, relay-only, symmetric ↔ symmetric | ✅ ~2.1 s | Proves the relay path works |
 | TURN, all candidate types, symmetric NAT | ✅ ~2.1 s (after 3b) | Was a lab artifact (3b). If the TURN server stops relaying, the offerer retries relay-only after 15 s (3a, ~17 s) |
 | Cone ↔ cone at 3% loss / relay at 2% loss | ⚠️ cone 3% loss flaky (18/20, connect stage); relay 2% loss ✅ (20/20, 6a) | webrtc-ice sends one STUN Binding request per server (no retransmit), so a lost one leaves a peer without a srflx candidate (`ice`); rarer DTLS final-flight loss (`sctp`). SCTP SACK desync and delayed-ack bugs patched in 6a |
-| Voice at 2% loss / 150 ms one way, and at 512 kbit | ✅ (6b) | Transport only: loss ~2%, jitter ~10 ms, round trip ~300 ms. The app does not conceal lost packets yet |
+| Voice at 2% loss / 150 ms one way, and at 512 kbit | ✅ (6b) | Loss ~2%, jitter ~10 ms, round trip ~300 ms; no audible silence. Screen share at 2% loss: every lost packet recovered, longest freeze ~0.5 s |
 | UDP blocked (corporate / guest Wi-Fi) | ✅ ~2.1 s (TURN over TCP), ~7 s via rendezvous with only TCP 443 (step 5) | TURN over TCP/TLS since webrtc 0.17.5. Needs a TURN server with a `turns:` URL on port 443 |
 
 ## Connection ladder after this plan
@@ -600,8 +600,29 @@ signaling all ride on the data channel, and it stalls at 2–3% loss today.
   variation, 480 ms round trip, and a 60 kbit link each failed 2 of 2.
 - Found: the app never read RTCP, so webrtc-rs ignored the receiver reports.
   Fixed for audio.
-- Left open (TODO 6b): voice playback has no jitter buffer or loss concealment;
-  screen share does not retransmit lost packets; no video row.
+- Hiding the loss (0.2.19):
+  - Voice: a jitter buffer that adapts its delay (`voice_playout.rs`). A lost
+    frame is rebuilt from the low-bitrate copy in the next packet (Opus in-band
+    FEC), else concealed. The rows also limit silence after playing started
+    (100 ms in total); 20 lossy runs had none.
+  - Screen share: packets are put back in order and a gap waits 600 ms for the
+    retransmit (`video_receive.rs`). After that the viewer skips to a keyframe,
+    which it asks for (RTCP PLI). The sender now reads RTCP, which makes
+    webrtc-rs answer NACKs. The SRTP replay window had to grow from 64 to 4096
+    packets, or retransmits were dropped as replays.
+  - Row `cone-fwd-screen-lossy` (voice limits plus: longest freeze 1 s, 90% of
+    frames shown), 20 s of 640x360 at 1.5 Mbit/s:
+
+    | Build | Frames shown of ~584 | Longest freeze |
+    |---|---|---|
+    | no retransmits | 184–253 (3 runs) | 1.4–3.7 s |
+    | retransmits, replay window 64 | 431–440 (3 runs) | 0.8–1.4 s |
+    | both | 554–565 (10 runs) | 0.4–0.6 s |
+
+    The frames still missing are from the start: packets sent before the viewer
+    knows the track are lost, so it asks for a keyframe once.
+- Left open (TODO 6b): skipped renegotiations are not retried; keyframes of a
+  static screen.
 - Original scope, for reference:
 - Probe: send a synthetic Opus audio track (and optionally video) and report
   loss, jitter and round-trip time from RTCP stats.
