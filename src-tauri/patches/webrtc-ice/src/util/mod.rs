@@ -86,10 +86,22 @@ pub async fn stun_request(
         let mut rto = STUN_RTO;
         let mut resend_at = Instant::now() + rto;
         let mut bs = vec![0_u8; MAX_MESSAGE_SIZE];
+        // False after a receive error, until the next request.
+        let mut receiving = true;
         loop {
             tokio::select! {
-                received = conn.recv_from(&mut bs) => {
-                    let (n, from) = received?;
+                received = conn.recv_from(&mut bs), if receiving => {
+                    let (n, from) = match received {
+                        Ok(received) => received,
+                        // Windows reports an ICMP "port unreachable" here. The
+                        // next request can still be answered.
+                        Err(err) if sent < STUN_MAX_REQUESTS => {
+                            log::debug!("receive error while waiting for STUN from {server_addr}: {err}");
+                            receiving = false;
+                            continue;
+                        }
+                        Err(err) => return Err(err.into()),
+                    };
                     let mut res = Message::new();
                     res.raw = bs[..n].to_vec();
                     // Not an answer to this request: keep waiting.
@@ -104,6 +116,7 @@ pub async fn stun_request(
                     if let Err(err) = conn.send_to(&request.raw, server_addr).await {
                         log::debug!("could not resend the STUN request to {server_addr}: {err}");
                     }
+                    receiving = true;
                     sent += 1;
                     rto *= 2;
                     resend_at = Instant::now() + rto;

@@ -35,8 +35,8 @@ runs: 3 failed in ICE; each of them had exactly one srflx gather timeout
 
 **Suggested fix:** retransmit the request in `stun_request` (same
 transaction ID) at 500 ms, 1 s, 2 s, … until a reply with that transaction
-ID arrives or the deadline passes. In the same lab, 200 runs per build: 174
-connected without the change and 200 with it. Today the reply's transaction ID is not
+ID arrives or the deadline passes. In the same lab, 300 runs per build: 262
+passed without the change and 299 with it. Today the reply's transaction ID is not
 checked; with retransmits it should be, and other packets skipped.
 
 **Workaround in the meantime:** list more than one STUN server (each is a

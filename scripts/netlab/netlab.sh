@@ -186,6 +186,11 @@ cmd_up() {
 
   # Impair both WAN links in both directions (each qdisc shapes egress).
   if [[ -n $netem ]]; then
+    # netem also drops ARP. After 3 lost requests Linux reports "No route to
+    # host", which is not what these rows are about: keep asking.
+    nsx hf-natA sysctl -qw net.ipv4.neigh.wan.mcast_solicit=20
+    nsx hf-natB sysctl -qw net.ipv4.neigh.wan.mcast_solicit=20
+    nsx hf-pub sysctl -qw net.ipv4.neigh.inet.mcast_solicit=20
     for pair in "hf-natA wan" "hf-natB wan" "hf-pub pubA" "hf-pub pubB"; do
       read -r ns dev <<<"$pair"
       # shellcheck disable=SC2086
@@ -407,7 +412,7 @@ cmd_case() { # see usage
 #                          safety net. symA-symB-fwd-relay-loss is `pass` (CI 20/20 since the
 #                          patch, lab 20/20). cone-fwd-stun-lossy is `pass` since the patched
 #                          webrtc-ice (src-tauri/patches/webrtc-ice) sends a lost STUN
-#                          request again: lab 174/200 before, 200/200 after.
+#                          request again: lab 262/300 before, 299/300 after.
 #   *-turn (symmetric)   → direct ICE over mixed candidates, connect_ms ≈ 2 s,
 #                          relay_retry false (the selected pair is usually one
 #                          peer's host/srflx candidate to the other's relay)

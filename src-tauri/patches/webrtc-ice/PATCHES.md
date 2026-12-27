@@ -17,15 +17,17 @@ offers only its private address, and the connection can fail at stage `ice`.
 ## The fix
 
 - The same request (same transaction ID) is sent again after 500 ms, then after
-  another 1 s, 2 s and so on, at most 7 times (RFC 8489 section 6.2.1). The caller's
+  another 1 s, 2 s and so on, at most 7 requests in all (RFC 8489 section 6.2.1). The caller's
   5 s limit does not change, so there are 4 requests in practice.
+- A receive error does not end the wait while more requests are due. Windows
+  reports an ICMP "port unreachable" as one.
 - Packets that are not an answer to this request are skipped. Before, any packet
   ended the wait.
 
-NAT lab, `cone-fwd-stun-lossy` (3% loss per link), 200 runs per build side by
-side: 174 connected without the patch and 200 with it (plan step 6a).
+NAT lab, `cone-fwd-stun-lossy` (3% loss per link), 300 runs per build side by
+side: 262 passed without the patch and 299 with it (plan step 6a).
 
-Unit tests (all three fail on the original code): `test_stun_request_*` in
+Unit tests (all four fail on the original code): `test_stun_request_*` in
 `src/util/util_test.rs`. Run them from a copy of this directory, with the
 `Cargo.lock` of the crates.io package and a target directory of its own:
 `cargo test --lib`.

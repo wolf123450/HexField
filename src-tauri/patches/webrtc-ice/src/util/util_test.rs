@@ -118,17 +118,70 @@ async fn test_stun_request_skips_other_packets() {
     assert_eq!(addr.port, 4000);
 }
 
+/// A socket whose first receive fails, as on Windows after an ICMP error.
+struct FailsOnce(tokio::net::UdpSocket, std::sync::atomic::AtomicBool);
+
+#[async_trait::async_trait]
+impl Conn for FailsOnce {
+    async fn connect(&self, _addr: SocketAddr) -> util::Result<()> {
+        unreachable!()
+    }
+    async fn recv(&self, _buf: &mut [u8]) -> util::Result<usize> {
+        unreachable!()
+    }
+    async fn recv_from(&self, buf: &mut [u8]) -> util::Result<(usize, SocketAddr)> {
+        if !self.1.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset).into());
+        }
+        Ok(self.0.recv_from(buf).await?)
+    }
+    async fn send(&self, _buf: &[u8]) -> util::Result<usize> {
+        unreachable!()
+    }
+    async fn send_to(&self, buf: &[u8], target: SocketAddr) -> util::Result<usize> {
+        Ok(self.0.send_to(buf, target).await?)
+    }
+    fn local_addr(&self) -> util::Result<SocketAddr> {
+        Ok(self.0.local_addr()?)
+    }
+    fn remote_addr(&self) -> Option<SocketAddr> {
+        None
+    }
+    async fn close(&self) -> util::Result<()> {
+        Ok(())
+    }
+    fn as_any(&self) -> &(dyn std::any::Any + Send + Sync) {
+        self
+    }
+}
+
+#[tokio::test]
+async fn test_stun_request_continues_after_a_receive_error() {
+    let (server, _requests) = stun_server(|number, request| match number {
+        1 => vec![],
+        _ => vec![binding_response(request.transaction_id, 4000)],
+    })
+    .await;
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let conn: Arc<dyn Conn + Send + Sync> = Arc::new(FailsOnce(socket, false.into()));
+
+    let addr = get_xormapped_addr(&conn, server, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(addr.port, 4000);
+}
+
 #[tokio::test]
 async fn test_stun_request_gives_up_at_the_deadline() {
     let (server, mut requests) = stun_server(|_, _| vec![]).await;
 
     let started = Instant::now();
-    let result = get_xormapped_addr(&client().await, server, Duration::from_millis(1700)).await;
+    let result = get_xormapped_addr(&client().await, server, Duration::from_millis(2500)).await;
     assert!(result.is_err());
     let elapsed = started.elapsed();
-    assert!(elapsed >= Duration::from_millis(1700) && elapsed < Duration::from_millis(3000));
+    assert!(elapsed >= Duration::from_millis(2500) && elapsed < Duration::from_millis(4500));
 
-    // At 0 ms, 500 ms and 1500 ms.
+    // At 0 ms, 500 ms and 1500 ms; the next one would be at 3500 ms.
     let mut count = 0;
     while requests.try_recv().is_ok() {
         count += 1;

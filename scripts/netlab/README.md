@@ -213,6 +213,10 @@ the host's LAN address, just like an invite created behind an unmapped NAT.
   (`src-tauri/patches/webrtc-ice/PATCHES.md`), and the row is `pass`. To see
   whether a peer got no answer, run with `PROBE_ARGS=--verbose` (CI does) and look
   for `could not get server reflexive address` in `<case>.*.err`.
+- **Too many labs in parallel fail in blocks.** All network namespaces share one
+  kernel neighbour table (1024 entries by default). When it is full, whole runs
+  fail with `No route to host` or no STUN answer, and `dmesg` shows `neighbor
+  table overflow`. About 25 labs at once worked on one machine; 48 did not.
 
 - Joins with no port forward fail at the signaling stage, before WebRTC starts.
 - Symmetric NAT on either side fails with STUN only, as expected.

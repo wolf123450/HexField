@@ -21,7 +21,7 @@ optional, and the app always tries the direct path first.
 | Symmetric NAT (CGNAT) on either side, STUN only | ❌ | Needs a relay |
 | TURN, relay-only, symmetric ↔ symmetric | ✅ ~2.1 s | Proves the relay path works |
 | TURN, all candidate types, symmetric NAT | ✅ ~2.1 s (after 3b) | Was a lab artifact (3b). If the TURN server stops relaying, the offerer retries relay-only after 15 s (3a, ~17 s) |
-| Cone ↔ cone at 3% loss / relay at 2% loss | ✅ cone 3% loss (200/200, 6a); ✅ relay 2% loss (20/20, 6a) | Patched in 6a: webrtc-ice sends lost STUN requests again; SCTP SACK desync and delayed ack. DTLS final-flight loss fixed in webrtc 0.17.5 |
+| Cone ↔ cone at 3% loss / relay at 2% loss | ✅ cone 3% loss (399/400, 6a); ✅ relay 2% loss (20/20, 6a) | Patched in 6a: webrtc-ice sends lost STUN requests again; SCTP SACK desync and delayed ack. DTLS final-flight loss fixed in webrtc 0.17.5 |
 | Voice at 2% loss / 150 ms one way, and at 512 kbit | ✅ (6b) | Loss ~2%, jitter ~10 ms, round trip ~300 ms; no audible silence. Screen share at 2% loss: every lost packet recovered, longest freeze ~0.5 s |
 | UDP blocked (corporate / guest Wi-Fi) | ✅ ~2.1 s (TURN over TCP), ~7 s via rendezvous with only TCP 443 (step 5) | TURN over TCP/TLS since webrtc 0.17.5. Needs a TURN server with a `turns:` URL on port 443 |
 
@@ -561,9 +561,10 @@ signaling all ride on the data channel, and it stalls at 2–3% loss today.
     default (`networkStore.ts`), which makes this much rarer in real use; the
     lab row has one. **Fixed here:** the vendored webrtc-ice
     (`src-tauri/patches/webrtc-ice/`, see its `PATCHES.md`) sends the request
-    again after 500 ms, 1 s and 2 s, within the same 5 s. Lab, 200 runs per
-    build side by side: **174/200 before** (all 26 at `ice`, 24 of them with a
-    srflx timeout), **200/200 after**, with no srflx timeout. Upstream draft in
+    again after 500 ms, 1 s and 2 s, within the same 5 s. Lab, 300 runs per
+    build side by side: **262/300 before** (34 of the 38 failures at `ice`),
+    **299/300 after** (the one failure was a lab fault: too many parallel labs,
+    see the README). Alone, 399/400: one ping took more than 5 s. Upstream draft in
     [`upstream/webrtc-ice-stun-retransmit.md`](upstream/webrtc-ice-stun-retransmit.md).
   - `sctp` (rarer; 1 in 4 runs of one earlier batch): the joiner reached
     `Connected` and the host stayed `Connecting` — the DTLS side that sent the
