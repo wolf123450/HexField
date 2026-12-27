@@ -22,6 +22,7 @@ optional, and the app always tries the direct path first.
 | TURN, relay-only, symmetric ↔ symmetric | ✅ ~2.1 s | Proves the relay path works |
 | TURN, all candidate types, symmetric NAT | ✅ ~2.1 s (after 3b) | Was a lab artifact (3b). If the TURN server stops relaying, the offerer retries relay-only after 15 s (3a, ~17 s) |
 | Cone ↔ cone at 3% loss / relay at 2% loss | ⚠️ cone 3% loss flaky (18/20, connect stage); relay 2% loss ✅ (20/20, 6a) | webrtc-ice sends one STUN Binding request per server (no retransmit), so a lost one leaves a peer without a srflx candidate (`ice`); rarer DTLS final-flight loss (`sctp`). SCTP SACK desync and delayed-ack bugs patched in 6a |
+| Voice at 2% loss / 150 ms one way, and at 512 kbit | ✅ (6b) | Transport only: loss ~2%, jitter ~10 ms, round trip ~300 ms. The app does not conceal lost packets yet |
 | UDP blocked (corporate / guest Wi-Fi) | ✅ ~2.1 s (TURN over TCP), ~7 s via rendezvous with only TCP 443 (step 5) | TURN over TCP/TLS since webrtc 0.17.5. Needs a TURN server with a `turns:` URL on port 443 |
 
 ## Connection ladder after this plan
@@ -580,7 +581,28 @@ signaling all ride on the data channel, and it stalls at 2–3% loss today.
   back to `pass`: needs the STUN retransmit (or a second STUN server in the
   row).
 
-**6b. Media.**
+**6b. Media. Done (voice).**
+- `--media-secs` on the joiner adds an Opus track after the echo stage, through
+  the same `add_audio_track_to_all` renegotiation as joining a voice channel;
+  the host answers with its own track. Loss, jitter (RFC 3550) and the longest
+  gap are measured where the audio arrives (`rtp_stats.rs`); the round trip
+  comes from RTCP.
+- Rows and limits (loss / jitter / RTT), measured over 30 s in both directions:
+
+  | Row | Link, one way | Limits | Measured |
+  |---|---|---|---|
+  | `cone-fwd-voice` | clean | 0.5% / 10 ms / 50 ms | 0% / 0.5 ms / <1 ms |
+  | `cone-fwd-voice-lossy` | ~2% loss, 150 ms | 5% / 30 ms / 400 ms | 1.4–2.3% / 6–10 ms / ~300 ms |
+  | `cone-fwd-voice-slow` | 80 ms, 512 kbit | 1% / 15 ms / 250 ms | 0% / 0.4 ms / ~170 ms |
+
+- The lossy row passed 40 of 40 (10 s of voice each; worst 3.4% loss, 16.6 ms
+  jitter). Worse links fail it at stage `media`: 10% loss, 70 ms delay
+  variation, 480 ms round trip, and a 60 kbit link each failed 2 of 2.
+- Found: the app never read RTCP, so webrtc-rs ignored the receiver reports.
+  Fixed for audio.
+- Left open (TODO 6b): voice playback has no jitter buffer or loss concealment;
+  screen share does not retransmit lost packets; no video row.
+- Original scope, for reference:
 - Probe: send a synthetic Opus audio track (and optionally video) and report
   loss, jitter and round-trip time from RTCP stats.
 - Lab rows for voice at 2% loss / 150 ms, and at 512 kbit. Set quality

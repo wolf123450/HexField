@@ -362,7 +362,10 @@
     - [ ] `cone-fwd-stun-lossy` connect-stage failures (lab 18/20, CI 18/20; all at `ice`). Root cause `ice`: webrtc-ice sends one STUN Binding request per server, no retransmit (3/3 failures had one srflx gather timeout). Fix: patch webrtc-ice to retransmit (draft `docs/upstream/webrtc-ice-stun-retransmit.md`) or list the STUN server twice in the row. Rarer `sctp`: lost DTLS final flight, webrtc-rs#921, fixed by the bump to 0.17.5 (lab, 40 runs side by side: 0.17.5 34/40, all 6 failures at `ice` with one srflx timeout; 0.17.1 33/40)
     - [x] Bump `webrtc` 0.17.1 → 0.17.5 (DTLS final-flight fix #921, TURN over TCP/TLS #976, SCTP limits and panic fixes against hostile peers); webrtc-sctp 0.17.5 re-vendored with both fixes re-applied
     - [x] Spurious SCTP T3-rtx timeouts: webrtc-sctp `AckTimer` could not be restarted after it fired, so every second single message got no delayed SACK and the sender's T3-rtx fired. Patched (plus stale-timeout guard in both timers): delay 100ms, 30 pings: 14/13 T3 timeouts and 2 RTT samples → 0/0 and 28–29, 5 runs each
-  - [ ] 6b — Media under impairment (synthetic Opus track, RTCP loss/jitter thresholds)
+  - [x] 6b — Voice under impairment: probe `--media-secs` (synthetic Opus both ways; loss, jitter, RTCP round trip, pass/fail limits); lab rows `cone-fwd-voice`, `-lossy` (2% / 150 ms one way), `-slow` (512 kbit) are `pass`
+    - [x] RTCP was never read, so webrtc-rs ignored receiver reports (no round-trip time). Read it for audio senders and receivers
+    - [ ] Voice playback has no jitter buffer and no loss concealment (`media_manager.rs` decodes packets in arrival order and skips missing ones), so 2% loss is audible as gaps. Add a small reorder/jitter buffer and Opus PLC/FEC
+    - [ ] Screen share never retransmits lost packets: RTCP is not read for video senders, so NACKs go unanswered. Needs a reorder buffer before the H.264 depacketizer first (late packets would corrupt the next frame), then `read_sender_rtcp` for video; no video lab row yet
   - [ ] 7 — IPv6 endpoints in invites, double-NAT lab row, UPnP IPv6/PCP evaluation
   - [ ] 8 — Deploy default infra (GCP e2-micro + Caddy + Cloudflare TURN, needs 1.0) with usage alerts at 80% of free tiers; real-world validation across home / hotspot / guest Wi-Fi
 - [x] **Tests**
