@@ -145,9 +145,6 @@ result is in `media.video`.
 `netem` applies to each link, and a packet crosses two links each way, so
 `delay 75ms loss 1%` means 150 ms and about 2% loss one way.
 
-These rows ask the STUN server twice, because one lost STUN packet can stop the
-connection (see `cone-fwd-stun-lossy`) and they are not about that.
-
 The round trip is the median of one sample per second. RTCP uses the wall clock,
 and WSL2 can step it by almost a second, which shifts a single sample by as much.
 
@@ -208,12 +205,18 @@ the host's LAN address, just like an invite created behind an unmapped NAT.
     T3-rtx timeout instead of a SACK (14 spurious timeouts in 30 pings at
     400 ms RTT; 0 with the patch).
   - `symA-symB-fwd-relay-loss` is `pass` (CI 20/20 since the first patch, lab
-    20/20). `cone-fwd-stun-lossy` stays `any` (about 18/20): its failures are
-    connect-stage. `ice`: webrtc-ice sends one STUN Binding request per server,
-    with no retransmit, so a lost one leaves a peer without a srflx candidate
-    (look for `could not get server reflexive address` in `<case>.*.err`).
-    `sctp` (rarer): a lost DTLS final flight, fixed since webrtc 0.17.5.
-    Numbers: plan step 6a.
+    20/20).
+- **Lost STUN packets (plan step 6a).** webrtc-ice sent one STUN Binding request
+  per server, so a lost one left a peer without a srflx candidate, and
+  `cone-fwd-stun-lossy` failed at stage `ice` in about 1 run in 8. The app builds
+  a patched copy that sends the request again
+  (`src-tauri/patches/webrtc-ice/PATCHES.md`), and the row is `pass`. To see
+  whether a peer got no answer, run with `PROBE_ARGS=--verbose` (CI does) and look
+  for `could not get server reflexive address` in `<case>.*.err`.
+- **Too many labs in parallel fail in blocks.** All network namespaces share one
+  kernel neighbour table (1024 entries by default). When it is full, whole runs
+  fail with `No route to host` or no STUN answer, and `dmesg` shows `neighbor
+  table overflow`. About 25 labs at once worked on one machine; 48 did not.
 
 - Joins with no port forward fail at the signaling stage, before WebRTC starts.
 - Symmetric NAT on either side fails with STUN only, as expected.

@@ -186,6 +186,11 @@ cmd_up() {
 
   # Impair both WAN links in both directions (each qdisc shapes egress).
   if [[ -n $netem ]]; then
+    # netem also drops ARP. After 3 lost requests Linux reports "No route to
+    # host", which is not what these rows are about: keep asking.
+    nsx hf-natA sysctl -qw net.ipv4.neigh.wan.mcast_solicit=20
+    nsx hf-natB sysctl -qw net.ipv4.neigh.wan.mcast_solicit=20
+    nsx hf-pub sysctl -qw net.ipv4.neigh.inet.mcast_solicit=20
     for pair in "hf-natA wan" "hf-natB wan" "hf-pub pubA" "hf-pub pubB"; do
       read -r ns dev <<<"$pair"
       # shellcheck disable=SC2086
@@ -304,11 +309,6 @@ cmd_case() { # see usage
   if [[ $event == voice:* ]]; then
     local max_loss max_jitter max_rtt max_silence max_freeze
     IFS=: read -r _ max_loss max_jitter max_rtt max_silence max_freeze <<<"$event"
-    # Extra STUN queries (the app has several servers too): webrtc-ice sends each
-    # one once, and these rows judge voice, not whether that packet survived. A
-    # peer that loses all of them fails at stage `ice`, about 1 run in 1000 at 1%
-    # loss with two queries.
-    ice_args+=(--ice "stun:198.51.100.1:3478" --ice "stun:198.51.100.1:3478")
     voice_args=(--media-secs "${VOICE_SECS:-30}" --max-loss-pct "$max_loss" --max-jitter-ms "$max_jitter" --max-media-rtt-ms "$max_rtt" --max-silence-ms "$max_silence")
     [[ -n $max_freeze ]] && voice_args+=(--max-freeze-ms "$max_freeze")
     event=-
@@ -410,10 +410,9 @@ cmd_case() { # see usage
 #                          (src-tauri/patches/webrtc-sctp: SACK desync, delayed-ack timer);
 #                          a buffered_amount() watchdog (~80 s, webrtc_manager.rs) stays as a
 #                          safety net. symA-symB-fwd-relay-loss is `pass` (CI 20/20 since the
-#                          patch, lab 20/20). cone-fwd-stun-lossy stays `any` (about 18/20):
-#                          webrtc-ice sends one STUN Binding request with no retransmit, so
-#                          a lost one leaves a peer without srflx (`ice`); rarer DTLS
-#                          final-flight loss (`sctp`) is fixed since webrtc 0.17.5.
+#                          patch, lab 20/20). cone-fwd-stun-lossy is `pass` since the patched
+#                          webrtc-ice (src-tauri/patches/webrtc-ice) sends a lost STUN
+#                          request again: lab 262/300 before, 299/300 after.
 #   *-turn (symmetric)   → direct ICE over mixed candidates, connect_ms ≈ 2 s,
 #                          relay_retry false (the selected pair is usually one
 #                          peer's host/srflx candidate to the other's relay)
@@ -438,7 +437,7 @@ cmd_case() { # see usage
 CASES=(
   "cone-fwd-stun             cone      cone      yes stun  -                         pass direct"
   "cone-nofwd-stun           cone      cone      no  stun  -                         fail -"
-  "cone-fwd-stun-lossy       cone      cone      yes stun  delay_80ms_20ms_loss_3%   any  direct"
+  "cone-fwd-stun-lossy       cone      cone      yes stun  delay_80ms_20ms_loss_3%   pass direct"
   "cone-fwd-stun-slow        cone      cone      yes stun  delay_250ms_rate_512kbit  pass direct"
   "symA-coneB-fwd-stun       symmetric cone      yes stun  -                         fail -"
   "symA-symB-fwd-stun        symmetric symmetric yes stun  -                         fail -"

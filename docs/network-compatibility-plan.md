@@ -21,7 +21,7 @@ optional, and the app always tries the direct path first.
 | Symmetric NAT (CGNAT) on either side, STUN only | ❌ | Needs a relay |
 | TURN, relay-only, symmetric ↔ symmetric | ✅ ~2.1 s | Proves the relay path works |
 | TURN, all candidate types, symmetric NAT | ✅ ~2.1 s (after 3b) | Was a lab artifact (3b). If the TURN server stops relaying, the offerer retries relay-only after 15 s (3a, ~17 s) |
-| Cone ↔ cone at 3% loss / relay at 2% loss | ⚠️ cone 3% loss flaky (18/20, connect stage); relay 2% loss ✅ (20/20, 6a) | webrtc-ice sends one STUN Binding request per server (no retransmit), so a lost one leaves a peer without a srflx candidate (`ice`); rarer DTLS final-flight loss (`sctp`). SCTP SACK desync and delayed-ack bugs patched in 6a |
+| Cone ↔ cone at 3% loss / relay at 2% loss | ✅ cone 3% loss (399/400, 6a); ✅ relay 2% loss (20/20, 6a) | Patched in 6a: webrtc-ice sends lost STUN requests again; SCTP SACK desync and delayed ack. DTLS final-flight loss fixed in webrtc 0.17.5 |
 | Voice at 2% loss / 150 ms one way, and at 512 kbit | ✅ (6b) | Loss ~2%, jitter ~10 ms, round trip ~300 ms; no audible silence. Screen share at 2% loss: every lost packet recovered, longest freeze ~0.5 s |
 | UDP blocked (corporate / guest Wi-Fi) | ✅ ~2.1 s (TURN over TCP), ~7 s via rendezvous with only TCP 443 (step 5) | TURN over TCP/TLS since webrtc 0.17.5. Needs a TURN server with a `turns:` URL on port 443 |
 
@@ -448,13 +448,13 @@ The options considered before 0.17.4:
 **6a. Data-channel reliability under loss (high priority).** Chat, sync and
 signaling all ride on the data channel, and it stalls at 2–3% loss today.
 
-> **Partially done.** webrtc-sctp is patched (vendored, `[patch.crates-io]`)
+> **Done** (upstream PRs not posted yet). webrtc-sctp is patched (vendored, `[patch.crates-io]`)
 > for two bugs: the SACK desync (clears the stall when it is triggered on
 > purpose) and a delayed-ack timer that stopped sending delayed SACKs (the
 > spurious T3-rtx timeouts). `symA-symB-fwd-relay-loss` is now `pass`.
-> `cone-fwd-stun-lossy` stays `any`: its failures are connect-stage, caused
-> by webrtc-ice (one STUN Binding request, no retransmit) and, more rarely, by
-> DTLS (fixed by the bump to 0.17.5). Details below.
+> `cone-fwd-stun-lossy` is `pass` too: its failures were connect-stage, caused
+> by webrtc-ice (one STUN Binding request, no retransmit; patched) and, more
+> rarely, by DTLS (fixed by the bump to 0.17.5). Details below.
 
 - **Root cause (confirmed by reading `webrtc-sctp` 0.17.1 source and by a
   controlled lab trigger):** `AssociationInternal::process_selective_ack` in
@@ -544,8 +544,8 @@ signaling all ride on the data channel, and it stalls at 2–3% loss today.
   (joiner) / 13 (host) T3 timeouts and 2 RTT samples in every run; after 0 / 0
   and 28–29 samples in every run.** Upstream `v0.17.x` (0.17.5) still has the
   bug; PR text in [`upstream/webrtc-sctp-sack.md`](upstream/webrtc-sctp-sack.md).
-- **`cone-fwd-stun-lossy` connect-stage failures (root causes found, not
-  fixed here).** Lab runs in private namespaces (README recipe), N=20 per
+- **`cone-fwd-stun-lossy` connect-stage failures (fixed).** Lab runs before the
+  fix in private namespaces (README recipe), N=20 per
   build: **18/20** with this patch, **19/20** with an experimental build on
   webrtc 0.17.4 (same two sctp fixes re-applied). CI since the first patch:
   18/20. Every failure was at stage `ice`.
@@ -559,9 +559,12 @@ signaling all ride on the data channel, and it stalls at 2–3% loss today.
     reflexive address … deadline has elapsed` (2 on the joiner, 1 on the
     host), and no passing run had one. The app lists two STUN servers by
     default (`networkStore.ts`), which makes this much rarer in real use; the
-    lab row has one. Fix options: vendor-patch webrtc-ice to retransmit the
-    Binding request (500 ms RTO, doubling), or list each STUN server twice
-    (two gathers). Draft in
+    lab row has one. **Fixed here:** the vendored webrtc-ice
+    (`src-tauri/patches/webrtc-ice/`, see its `PATCHES.md`) sends the request
+    again after 500 ms, 1 s and 2 s, within the same 5 s. Lab, 300 runs per
+    build side by side: **262/300 before** (34 of the 38 failures at `ice`),
+    **299/300 after** (the one failure was a lab fault: too many parallel labs,
+    see the README). Alone, 399/400: one ping took more than 5 s. Upstream draft in
     [`upstream/webrtc-ice-stun-retransmit.md`](upstream/webrtc-ice-stun-retransmit.md).
   - `sctp` (rarer; 1 in 4 runs of one earlier batch): the joiner reached
     `Connected` and the host stayed `Connecting` — the DTLS side that sent the
@@ -580,9 +583,7 @@ signaling all ride on the data channel, and it stalls at 2–3% loss today.
   lab user lost their STUN/TURN server mid-case (failures at `ice` and ICE
   `Disconnected`); those runs are excluded above. Use the README's private
   instance recipe (another coturn realm) for parallel runs.
-- Done when `cone-fwd-stun-lossy` passes 20 of 20 and is switched from `any`
-  back to `pass`: needs the STUN retransmit (or a second STUN server in the
-  row).
+- `cone-fwd-stun-lossy` passes and is switched from `any` back to `pass`.
 
 **6b. Media. Done (voice).**
 - `--media-secs` on the joiner adds an Opus track after the echo stage, through

@@ -1,7 +1,8 @@
 # Upstream draft: webrtc-ice sends one STUN Binding request when it gathers srflx
 
-Draft for webrtc-rs/webrtc (crate `webrtc-ice`, path `ice/`). Not posted. No
-local patch yet; lab numbers are in `docs/network-compatibility-plan.md`
+Draft for webrtc-rs/webrtc (crate `webrtc-ice`, path `ice/`). Not posted.
+Local patch with tests: `src-tauri/patches/webrtc-ice` (see its `PATCHES.md`);
+lab numbers are in `docs/network-compatibility-plan.md`
 step 6a. The maintainer accepts bug-fix PRs on `v0.17.x` (see #914). Before
 posting, check `master` (sans-IO rewrite) and search for existing issues
 ("server reflexive", "stun_request", "retransmit").
@@ -34,7 +35,8 @@ runs: 3 failed in ICE; each of them had exactly one srflx gather timeout
 
 **Suggested fix:** retransmit the request in `stun_request` (same
 transaction ID) at 500 ms, 1 s, 2 s, … until a reply with that transaction
-ID arrives or the deadline passes. Today the reply's transaction ID is not
+ID arrives or the deadline passes. In the same lab, 300 runs per build: 262
+passed without the change and 299 with it. Today the reply's transaction ID is not
 checked; with retransmits it should be, and other packets skipped.
 
 **Workaround in the meantime:** list more than one STUN server (each is a
