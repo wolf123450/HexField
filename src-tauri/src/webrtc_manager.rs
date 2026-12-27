@@ -972,6 +972,10 @@ impl WebRTCManager {
         let dc_watchdog = dc.clone();
         let pid_watchdog = peer_id.clone();
         let app_watchdog = app.clone();
+        // webrtc-rs runs the open handler and the message reader as separate
+        // tasks, so the first messages can be read before the handler is done.
+        let (ready_tx, ready_rx) = tokio::sync::watch::channel(false);
+        let ready_tx = Arc::new(ready_tx);
 
         dc.on_open(Box::new(move || {
             let slot2 = slot_open.clone();
@@ -985,6 +989,7 @@ impl WebRTCManager {
             let dc_wd = dc_watchdog.clone();
             let pid_wd = pid_watchdog.clone();
             let app_wd = app_watchdog.clone();
+            let ready = ready_tx.clone();
             Box::pin(async move {
                 *slot2.lock().await = Some(dc2);
                 let connection_type = match pc2.upgrade() {
@@ -996,6 +1001,7 @@ impl WebRTCManager {
                     "webrtc_connected",
                     ConnectedEvent { user_id: pid2, connection_type: connection_type.map(ConnectionType::as_str) },
                 );
+                ready.send_replace(true);
                 Self::spawn_stall_watchdog(manager2, pid_wd, dc_wd, slot_wd, media2, app_wd);
             })
         }));
@@ -1005,7 +1011,11 @@ impl WebRTCManager {
         dc.on_message(Box::new(move |msg: DataChannelMessage| {
             let pid2 = pid_msg.clone();
             let app2 = app_msg.clone();
+            let mut ready = ready_rx.clone();
             Box::pin(async move {
+                // Until then a reply would find no channel, and the frontend
+                // does not know the peer is connected.
+                let _ = ready.wait_for(|open| *open).await;
                 if let Ok(text) = String::from_utf8(msg.data.to_vec()) {
                     let _ = app2.emit("webrtc_data", DataEvent { from: pid2, payload: text });
                 }
@@ -2337,8 +2347,8 @@ m=application 9
         }
     }
 
-    /// Alice (the offerer) connected to bob; both data channels open.
-    async fn connected_pair() -> Pair {
+    /// Alice (the offerer) has started to connect to bob.
+    async fn connecting_pair() -> Pair {
         let alice = test_manager();
         alice.set_local_user_id("alice".into());
         let bob = test_manager();
@@ -2350,8 +2360,14 @@ m=application 9
         let bob_sink: SharedSink = Arc::new(bob_tx);
         let alice_events = pump(alice_rx, "alice", bob.clone(), bob_sink.clone(), media.clone());
         let bob_events = pump(bob_rx, "bob", alice.clone(), alice_sink.clone(), media.clone());
-        let mut pair = Pair { alice, bob, alice_sink, media, alice_events, bob_events };
+        let pair = Pair { alice, bob, alice_sink, media, alice_events, bob_events };
         with_timeout(pair.alice.create_offer("bob", &pair.media, &pair.alice_sink)).await.unwrap();
+        pair
+    }
+
+    /// Alice (the offerer) connected to bob; both data channels open.
+    async fn connected_pair() -> Pair {
+        let mut pair = connecting_pair().await;
         assert!(next_named(&mut pair.alice_events, "webrtc_connected", Duration::from_secs(15)).await.is_some());
         assert!(next_named(&mut pair.bob_events, "webrtc_connected", Duration::from_secs(15)).await.is_some());
         pair
@@ -2361,6 +2377,37 @@ m=application 9
         let peers = mgr.peers.lock().await;
         let e = peers.get(peer).expect("peer entry");
         (e.pc.clone(), e.conn.clone())
+    }
+
+    /// A message can arrive before our open handler has stored the channel. It
+    /// must wait: a reply would find no channel and be dropped, and the frontend
+    /// would see data from a peer that is not connected yet.
+    #[tokio::test]
+    async fn a_message_waits_until_the_channel_is_ready_for_a_reply() {
+        let mut pair = connecting_pair().await;
+        let slot = with_timeout(async {
+            loop {
+                if let Some(entry) = pair.bob.peers.lock().await.get("alice") {
+                    break entry.conn.dc.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        // Keep bob's open handler from finishing while alice's message arrives.
+        let held = slot.lock().await;
+        assert!(held.is_none(), "bob's channel opened too early for this test");
+        assert!(next_named(&mut pair.alice_events, "webrtc_connected", Duration::from_secs(15)).await.is_some());
+        assert!(pair.alice.send("bob", "first".into()).await.unwrap());
+        let early = next_named(&mut pair.bob_events, "webrtc_data", Duration::from_millis(500)).await;
+        assert!(early.is_none(), "the message overtook the open handler");
+        drop(held);
+
+        assert!(next_named(&mut pair.bob_events, "webrtc_connected", Duration::from_secs(5)).await.is_some());
+        let data = next_named(&mut pair.bob_events, "webrtc_data", Duration::from_secs(5)).await;
+        assert_eq!(data.expect("the held message")["payload"], "first");
+        assert!(pair.bob.send("alice", "reply".into()).await.unwrap());
+        assert!(next_named(&mut pair.alice_events, "webrtc_data", Duration::from_secs(5)).await.is_some());
     }
 
     /// The remote closed the data channel (its SCTP side went away) while the
