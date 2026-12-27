@@ -106,8 +106,10 @@ pub async fn start_lan_server(
                     tokio::spawn(handle_incoming_lan_connection(stream, peers2, app2));
                 }
                 Err(e) => {
+                    // A client that reset its connection, or too many open
+                    // sockets. Both pass, so keep listening.
                     log::error!("[LAN] Accept error: {}", e);
-                    break;
+                    tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
                 }
             }
         }
@@ -116,44 +118,22 @@ pub async fn start_lan_server(
     Ok(port)
 }
 
+/// Pause after a failed accept, so a lasting error does not spin.
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(200);
+
+/// A client must finish the handshake and say who it is within this time, or it
+/// would hold a socket open for nothing.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+
 async fn handle_incoming_lan_connection(
-    stream: tokio::net::TcpStream,
+    stream: TcpStream,
     lan_peers: Arc<LanPeers>,
     app: SharedSink,
 ) {
-    let ws = match accept_async(stream).await {
-        Ok(ws) => ws,
-        Err(e) => {
-            log::warn!("[LAN] WS handshake error: {}", e);
-            return;
-        }
+    let Ok(Some((peer_user_id, ws))) = tokio::time::timeout(HELLO_TIMEOUT, accept_hello(stream)).await else {
+        return;
     };
-
     let (mut sink, mut source) = ws.split();
-
-    // First frame must be { "type": "lan_hello", "userId": "<uuid>" }
-    let peer_user_id = match source.next().await {
-        Some(Ok(WsMessage::Text(text))) => {
-            match serde_json::from_str::<Value>(&text) {
-                Ok(v)
-                    if v.get("type").and_then(|t| t.as_str()) == Some("lan_hello") =>
-                {
-                    match v.get("userId").and_then(|u| u.as_str()) {
-                        Some(uid) => uid.to_string(),
-                        None => {
-                            log::warn!("[LAN] lan_hello missing userId");
-                            return;
-                        }
-                    }
-                }
-                _ => {
-                    log::warn!("[LAN] Expected lan_hello as first message");
-                    return;
-                }
-            }
-        }
-        _ => return,
-    };
 
     log::info!("[LAN] Peer {} connected (incoming)", peer_user_id);
     register_peer(
@@ -164,6 +144,42 @@ async fn handle_incoming_lan_connection(
         &mut source,
     )
     .await;
+}
+
+/// WebSocket handshake plus the client's `lan_hello`. Returns its user ID.
+async fn accept_hello(stream: TcpStream) -> Option<(String, WebSocketStream<TcpStream>)> {
+    let mut ws = match accept_async(stream).await {
+        Ok(ws) => ws,
+        Err(e) => {
+            log::warn!("[LAN] WS handshake error: {}", e);
+            return None;
+        }
+    };
+
+    // First frame must be { "type": "lan_hello", "userId": "<uuid>" }
+    let peer_user_id = match ws.next().await {
+        Some(Ok(WsMessage::Text(text))) => {
+            match serde_json::from_str::<Value>(&text) {
+                Ok(v)
+                    if v.get("type").and_then(|t| t.as_str()) == Some("lan_hello") =>
+                {
+                    match v.get("userId").and_then(|u| u.as_str()) {
+                        Some(uid) => uid.to_string(),
+                        None => {
+                            log::warn!("[LAN] lan_hello missing userId");
+                            return None;
+                        }
+                    }
+                }
+                _ => {
+                    log::warn!("[LAN] Expected lan_hello as first message");
+                    return None;
+                }
+            }
+        }
+        _ => return None,
+    };
+    Some((peer_user_id, ws))
 }
 
 // ── Outgoing LAN client ────────────────────────────────────────────────────
@@ -194,7 +210,8 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_DIAL_ENDPOINTS: usize = 8;
 
 /// Dial all endpoints at once and keep the first that completes a WebSocket
-/// handshake. The other attempts are dropped before they send anything.
+/// handshake. The others are dropped before they send `lan_hello`, so the host
+/// never registers them.
 async fn dial_first(
     endpoints: &[SignalEndpoint],
 ) -> Result<(WebSocketStream<MaybeTlsStream<TcpStream>>, String), String> {
@@ -566,6 +583,27 @@ mod tests {
         assert_eq!(url, endpoints[1].url());
         ws.send(WsMessage::Text("hi".into())).await.unwrap();
         assert_eq!(host.await.unwrap().as_deref(), Some("hi"));
+    }
+
+    #[tokio::test]
+    async fn hello_names_the_client_and_a_dropped_dial_is_ignored() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ep = [endpoint("127.0.0.1", listener.local_addr().unwrap().port())];
+
+        // A losing dial: handshake done, then dropped without lan_hello.
+        let host = async { accept_hello(listener.accept().await.unwrap().0).await };
+        let (dropped, _) = tokio::join!(host, async { drop(dial_first(&ep).await.unwrap()) });
+        assert!(dropped.is_none());
+
+        let host = async { accept_hello(listener.accept().await.unwrap().0).await };
+        let joiner = async {
+            let (mut ws, _) = dial_first(&ep).await.unwrap();
+            let hello = json!({ "type": "lan_hello", "userId": "bob" }).to_string();
+            ws.send(WsMessage::Text(hello.into())).await.unwrap();
+            ws
+        };
+        let (accepted, _ws) = tokio::join!(host, joiner);
+        assert_eq!(accepted.unwrap().0, "bob");
     }
 
     #[tokio::test]

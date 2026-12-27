@@ -645,9 +645,13 @@ signaling all ride on the data channel, and it stalls at 2–3% loss today.
 - **All addresses are dialed at once** (`lan.rs` `dial_first`) and the first to
   answer is used, with an 8 s limit. Before, each address was tried in turn, and
   one that never answers cost 20 s or more.
-- **UPnP behind a second NAT:** when the router's own external address is
-  private or carrier-grade (100.64.0.0/10), no port is mapped, so the invite
-  does not offer an address that cannot work.
+- **UPnP behind a second NAT:** nothing changed. The mapped port usually cannot
+  be reached then, but it can when the outer router forwards everything to the
+  inner one (DMZ), so the invite still offers it. A dead address costs little
+  now that all are dialed at once.
+- **Signal server:** it keeps listening after an accept error (before, one error
+  stopped it until restart), and drops clients that do not say who they are
+  within 10 s.
 - **Lab rows** (`pass`): `double-fwd-stun`, `double-both-nofwd-rdv`,
   `v6-symA-symB-nofwd-rdv`, `v6-symA-symB-invite`, `v6-joiner-only-fwd-stun`;
   20/20 each. The build before this step fails `v6-symA-symB-invite`.
